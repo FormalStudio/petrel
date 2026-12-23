@@ -7,12 +7,13 @@ use std::mem::MaybeUninit;
 use std::path::Path;
 use std::ptr::{self, NonNull};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use objc2::rc::autoreleasepool;
-use objc2_app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
+use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
 #[allow(deprecated)]
 use objc2_application_services::{
     AXError, AXIsProcessTrustedWithOptions, AXUIElement, AXValue, AXValueType, GetFrontProcess, GetProcessPID,
@@ -31,6 +32,8 @@ use super::system::{Element, Key, NoDiskAccess, Read, Rect, System, Unreadable};
 const MESSAGES: &str = "com.apple.MobileSMS";
 /// Messages answers in a few milliseconds, or is stuck.
 const ANSWER: f32 = 1.0;
+/// Between two looks at what is in front.
+const MOMENT: Duration = Duration::from_millis(20);
 
 #[derive(Clone)]
 struct Clock {
@@ -160,6 +163,11 @@ pub struct ThisMac {
     clock: Clock,
     /// When Messages was last seen in front.
     in_front: Arc<Mutex<Option<Instant>>>,
+    /// Whether it was Petrel that brought it there, and what was in front until then.
+    is_ours: Arc<AtomicBool>,
+    behind: Cell<Option<libc::pid_t>>,
+    /// Whether it got there.
+    came: Cell<bool>,
 }
 
 impl ThisMac {
@@ -168,16 +176,24 @@ impl ThisMac {
         unsafe { AXUIElement::new_system_wide().set_messaging_timeout(ANSWER) };
         let in_front: Arc<Mutex<Option<Instant>>> = Arc::default();
         let seen = Arc::downgrade(&in_front);
+        let is_ours = Arc::new(AtomicBool::new(false));
+        let ours = is_ours.clone();
         thread::spawn(move || {
             while let Some(seen) = seen.upgrade() {
-                if autoreleasepool(|_| messages_pid().is_some_and(|pid| Some(pid) == front_pid())) {
+                if autoreleasepool(|_| is_in_front()) && !ours.load(Ordering::Relaxed) {
                     *seen.lock().unwrap() = Some(Instant::now());
                 }
                 drop(seen);
                 thread::sleep(Duration::from_secs(1));
             }
         });
-        Self { clock: Clock { start: Instant::now(), stop: Rc::new(Cell::new(Duration::MAX)) }, in_front }
+        Self {
+            clock: Clock { start: Instant::now(), stop: Rc::new(Cell::new(Duration::MAX)) },
+            in_front,
+            is_ours,
+            behind: Cell::default(),
+            came: Cell::default(),
+        }
     }
 }
 
@@ -195,6 +211,24 @@ fn front_pid() -> Option<libc::pid_t> {
     let found =
         unsafe { GetFrontProcess(process.as_mut_ptr()) == 0 && GetProcessPID(process.as_ptr(), &raw mut pid) == 0 };
     found.then_some(pid)
+}
+
+fn since_any(events: &[CGEventType]) -> Duration {
+    let since = |kind| {
+        // The state of the hardware also counts what somebody does in another session.
+        let seconds = CGEventSource::seconds_since_last_event_type(CGEventSourceStateID::CombinedSessionState, kind);
+        Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX)
+    };
+    events.iter().copied().map(since).min().unwrap_or(Duration::MAX)
+}
+
+fn is_in_front() -> bool {
+    messages_pid().is_some_and(|pid| Some(pid) == front_pid())
+}
+
+fn activate(pid: libc::pid_t) -> bool {
+    NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+        .is_some_and(|app| app.activateWithOptions(NSApplicationActivationOptions::empty()))
 }
 
 fn preference(key: &str) -> Option<CFRetained<CFType>> {
@@ -256,28 +290,71 @@ impl System for ThisMac {
     }
 
     fn since_input(&self) -> Duration {
-        // The type that stands for any input also counts events nobody caused, and the state of the
-        // hardware also what somebody does in another session.
-        let input = [
-            CGEventType::KeyDown,
-            CGEventType::LeftMouseDown,
-            CGEventType::RightMouseDown,
-            CGEventType::OtherMouseDown,
-            CGEventType::MouseMoved,
-            CGEventType::LeftMouseDragged,
-            CGEventType::ScrollWheel,
-        ];
-        let since = |kind| {
-            let seconds =
-                CGEventSource::seconds_since_last_event_type(CGEventSourceStateID::CombinedSessionState, kind);
-            Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX)
-        };
-        input.into_iter().map(since).min().unwrap_or(Duration::MAX)
+        // The type that stands for any input also counts events nobody caused.
+        let others =
+            [CGEventType::KeyDown, CGEventType::MouseMoved, CGEventType::LeftMouseDragged, CGEventType::ScrollWheel];
+        since_any(&others).min(self.since_click())
+    }
+
+    fn since_click(&self) -> Duration {
+        since_any(&[CGEventType::LeftMouseDown, CGEventType::RightMouseDown, CGEventType::OtherMouseDown])
     }
 
     fn pointer(&self) -> (f64, f64) {
         let place = CGEvent::location(CGEvent::new(None).as_deref());
         (place.x, place.y)
+    }
+
+    fn come_forward(&self) {
+        autoreleasepool(|_| {
+            let Some(pid) = messages_pid() else { return };
+            self.is_ours.store(true, Ordering::Relaxed);
+            // No program has the number -1.
+            let front = front_pid().unwrap_or(-1);
+            self.behind.set((front != pid).then_some(front));
+            self.came.set(false);
+            activate(pid);
+            let start = Instant::now();
+            while !self.came.get() && start.elapsed() < Duration::from_secs(2) {
+                thread::sleep(MOMENT);
+                self.came.set(is_in_front());
+            }
+        });
+    }
+
+    fn step_back(&self) -> bool {
+        let Some(behind) = self.behind.take() else {
+            self.is_ours.store(false, Ordering::Relaxed);
+            return false;
+        };
+        autoreleasepool(|_| {
+            // It can still be on its way to the front.
+            let start = Instant::now();
+            while !self.came.get() && !is_in_front() && start.elapsed() < Duration::from_secs(1) {
+                thread::sleep(MOMENT);
+            }
+            let finder = || {
+                let finder = NSString::from_str("com.apple.finder");
+                let finder = NSRunningApplication::runningApplicationsWithBundleIdentifier(&finder).firstObject();
+                finder.map_or(-1, |finder| finder.processIdentifier())
+            };
+            for pid in [behind, finder()] {
+                let start = Instant::now();
+                if is_in_front() && activate(pid) {
+                    while is_in_front() && start.elapsed() < Duration::from_millis(500) {
+                        thread::sleep(MOMENT);
+                    }
+                }
+            }
+        });
+        self.is_ours.store(false, Ordering::Relaxed);
+        true
+    }
+
+    fn stay_in_front(&self) {
+        self.behind.take();
+        *self.in_front.lock().unwrap() = Some(Instant::now());
+        self.is_ours.store(false, Ordering::Relaxed);
     }
 
     fn open(&self, link: &str) {
@@ -305,13 +382,14 @@ impl System for ThisMac {
             Key::Delete => 0x33,
             Key::Escape => 0x35,
             Key::Down => 0x7d,
+            Key::Right => 0x7c,
         };
         let Some(pid) = autoreleasepool(|_| messages_pid()) else { return false };
         for down in [true, false] {
             let event = CGEvent::new_keyboard_event(None, code, down);
             // It would come with the modifiers somebody holds down at this moment.
             CGEvent::set_flags(event.as_deref(), CGEventFlags::empty());
-            if !self.on_console() {
+            if autoreleasepool(|_| front_pid()) != Some(pid) {
                 // The first half may have been given already.
                 return !down;
             }

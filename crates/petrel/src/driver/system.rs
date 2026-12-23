@@ -32,6 +32,7 @@ pub enum Key {
     Space,
     Delete,
     Down,
+    Right,
     Escape,
 }
 
@@ -98,11 +99,19 @@ pub trait System {
     fn since_in_front(&self) -> Duration;
     /// How long ago somebody used the keyboard or the pointer in this session.
     fn since_input(&self) -> Duration;
+    /// How long ago somebody pressed a button of the pointer in this session.
+    fn since_click(&self) -> Duration;
     fn pointer(&self) -> (f64, f64);
+    /// Brings Messages to the front of this session, which need not be the one on the display.
+    fn come_forward(&self);
+    /// Puts in front again what was there before `come_forward`. False when that was Messages.
+    fn step_back(&self) -> bool;
+    /// Leaves Messages in front instead, for whoever uses it now.
+    fn stay_in_front(&self);
     /// Has Messages open a link, without bringing it to the front.
     fn open(&self, link: &str);
-    /// Gives Messages, and no other program, a press of a key. False when this session is not on the
-    /// display: Messages can crash on a key there, and none is given.
+    /// Gives Messages, and no other program, a press of a key. False when it is not in front: Messages
+    /// has no window for keys then and crashes on one, so none is given.
     fn press(&self, key: Key) -> bool;
     /// The time of day as Messages writes it.
     fn time_of_day(&self, millis: i64) -> String;

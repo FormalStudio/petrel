@@ -1,7 +1,7 @@
 use std::cell::RefMut;
 use std::time::Duration;
 
-use petrel_proto::{Chat, ErrorCode, Feature, Message, Part, ReactionKind, Run};
+use petrel_proto::{Chat, ErrorCode, Message, Part, ReactionKind, Run};
 
 use super::fake::{Conversation, FakeMac, Line, MenuOf, Picker, Sheet, State, line};
 use super::messages::Messages;
@@ -46,7 +46,12 @@ impl Desk {
     fn perform(&mut self, action: &Action) -> Result<(), Refusal> {
         let start = self.mac.now();
         let done = self.driver.perform(action);
-        assert!(self.mac.now() - start < Duration::from_secs(15), "{:?}", self.mac.now() - start);
+        assert!(
+            self.mac.now() - start < Duration::from_secs(16),
+            "{:?} {action:?} {done:?} {:?}",
+            self.mac.now() - start,
+            self.state().log
+        );
         self.state().stop = Duration::MAX;
         if let Err(refusal) = &done {
             for private in ["hello", "mine", "where to", "ana", "Ana", "example.com", "Trip"] {
@@ -159,6 +164,7 @@ fn puts_a_tapback_on_and_takes_it_off() {
 fn chooses_an_emoji_with_the_keyboard_only_when_the_menu_lacks_it() {
     let fire = |on| react(ReactionKind::Emoji, Some("🔥"), on);
     assert_eq!(desk().does(&fire(true)), ["emoji 🔥"]);
+    assert_eq!(desk().does(&react(ReactionKind::Emoji, Some("🦀"), true)), ["emoji 🦀"]);
     assert_eq!(desk().does(&fire(false)), Vec::<String>::new());
     let mut desk = desk();
     desk.state().chats[1].lines[0].tapbacks = vec!["🔥".into()];
@@ -217,6 +223,10 @@ fn shows_typing_until_it_ends_and_then_goes_back() {
 fn starts_a_new_chat_with_exactly_the_people_asked_for() {
     assert_eq!(desk().does(&compose(&["a@example.com", "+34600000002"])), ["send hi to a@example.com++34600000002"]);
     desk().refuses(&compose(&[]), ErrorCode::Invalid);
+    let mut there = desk();
+    there.state().link_opens = Some(GROUP.into());
+    there.refuses(&compose(&["a@example.com", "b@example.com"]), ErrorCode::Ambiguous);
+    assert!(there.state().is_clean() && there.state().keys.is_empty());
     desk().refuses(&compose(&["a@example.com,b@example.com"]), ErrorCode::Invalid);
 }
 
@@ -323,7 +333,7 @@ fn leaves_a_draft_in_another_chat_as_it_is_and_goes_back() {
 
 #[test]
 fn stops_when_somebody_comes_in_between() {
-    let comes: [fn(&mut State); 2] = [|state| state.in_front = true, |state| state.show(GROUP)];
+    let comes: [fn(&mut State); 2] = [State::is_used, |state| state.show(GROUP)];
     for comes in comes {
         let mut at_menu = desk();
         at_menu.state().after_menu = Some(Box::new(comes));
@@ -339,35 +349,122 @@ fn stops_when_somebody_comes_in_between() {
 }
 
 #[test]
-fn never_presses_a_key_while_the_session_is_not_on_the_display() {
+fn does_everything_while_the_session_is_not_on_the_display() {
     for action in all() {
-        let mut desk = desk();
-        desk.state().on_console = false;
-        // What was in front when the display went to another user stays so.
-        desk.state().in_front = true;
-        let needs_keys = matches!(
-            action,
-            Action::Reply { .. }
-                | Action::Compose { .. }
-                | Action::Rename { .. }
-                | Action::AddMember { .. }
-                | Action::React { kind: ReactionKind::Emoji, .. }
-        );
-        if needs_keys {
-            desk.refuses(&action, ErrorCode::Unavailable);
-            assert!(desk.state().is_clean());
-        } else {
+        for stayed_in_front in [false, true] {
+            let mut desk = desk();
+            // What was in front when the display went to another user stays so.
+            (desk.state().on_console, desk.state().in_front) = (false, stayed_in_front);
             assert_eq!(desk.perform(&action), Ok(()));
+            assert_eq!(desk.state().forward, 0);
         }
-        assert!(desk.state().keys.is_empty());
     }
 }
 
 #[test]
-fn takes_the_text_back_when_the_display_goes_to_another_user() {
+fn comes_to_the_front_for_keys_and_only_when_nobody_uses_the_mac() {
+    for action in all() {
+        let mut idle = desk();
+        assert_eq!(idle.perform(&action), Ok(()));
+        assert!(!idle.state().in_front && idle.state().forward == 0);
+        let needs_keys = !idle.state().keys.is_empty();
+
+        let mut in_use = desk();
+        in_use.state().input = Some(Duration::from_secs(995));
+        if needs_keys {
+            in_use.refuses(&action, ErrorCode::Busy);
+            assert!(in_use.state().is_clean() && in_use.state().keys.is_empty());
+        } else {
+            assert_eq!(in_use.perform(&action), Ok(()));
+        }
+
+        let mut behind = desk();
+        behind.state().comes_forward = false;
+        assert_eq!(behind.perform(&action).is_err(), needs_keys);
+        assert!(behind.state().keys.is_empty() && behind.state().forward == 0);
+        assert!(behind.state().is_clean() || !needs_keys);
+    }
+}
+
+#[test]
+fn leaves_the_front_to_whoever_starts_to_use_messages() {
     let mut desk = desk();
-    desk.state().after_write = Some(Box::new(|state| state.on_console = false));
-    desk.refuses(&reply(), ErrorCode::Unavailable);
+    desk.state().after_write = Some(Box::new(|state| {
+        state.is_used();
+        state.pointer = (10.0, 10.0);
+    }));
+    desk.refuses(&reply(), ErrorCode::Busy);
+    assert!(desk.state().in_front && desk.state().open == ANA && desk.state().forward == 0);
+    // Typing meant for the program that was in front goes back to it.
+    let mut elsewhere = self::desk();
+    elsewhere.state().after_write = Some(Box::new(|state| {
+        state.pointer = (10.0, 10.0);
+        state.is_typed("");
+    }));
+    elsewhere.refuses(&reply(), ErrorCode::Busy);
+    assert!(!elsewhere.state().in_front && elsewhere.state().forward == 0);
+}
+
+#[test]
+fn gives_the_front_back_as_soon_as_somebody_types() {
+    let mut desk = desk();
+    desk.state().after_write = Some(Box::new(|state| {
+        for time in (100..3000).step_by(100) {
+            state.after(Duration::from_millis(time), |state| state.is_typed("x"));
+        }
+    }));
+    assert!(desk.perform(&reply()).is_err());
+    let state = desk.state();
+    let typed: usize = state.chats.iter().map(|chat| chat.draft.matches('x').count()).sum();
+    assert!((1..=4).contains(&typed), "{typed}");
+    assert!(!state.in_front && state.keys.is_empty());
+}
+
+#[test]
+fn says_that_it_may_have_been_done_when_somebody_pressed_return() {
+    let mut desk = desk();
+    desk.state().after_write = Some(Box::new(|state| {
+        state.after(Duration::from_millis(100), |state| {
+            state.chat().draft.clear();
+            state.input = Some(Duration::from_secs(1001));
+        });
+    }));
+    assert!(desk.perform(&reply()).unwrap_err().acted);
+
+    // The new chat takes the place of the new message, and can do so later than the field is empty.
+    for later in (0..600).step_by(50) {
+        let mut desk = self::desk();
+        desk.state().after_write = Some(Box::new(move |state| {
+            state.after(Duration::from_millis(100), move |state| {
+                state.chat().draft.clear();
+                state.is_typed("");
+                state.after(Duration::from_millis(later), |state| state.addressing = None);
+            });
+        }));
+        assert!(desk.perform(&compose(&["new@example.com"])).unwrap_err().acted, "{later}");
+    }
+}
+
+#[test]
+fn adds_nobody_who_is_not_on_imessage() {
+    let add = Action::AddMember { chat: chat(GROUP), address: "new@example.com".into() };
+    let mut never = desk();
+    never.state().registered = false;
+    never.refuses(&add, ErrorCode::Invalid);
+    assert!(never.state().is_clean());
+    let mut later = desk();
+    later.state().registered = false;
+    later.state().after_write = Some(Box::new(|state| {
+        state.after(Duration::from_secs(2), |state| state.registered = true);
+    }));
+    assert_eq!(later.does(&add).len(), 1);
+}
+
+#[test]
+fn takes_the_text_back_when_something_else_comes_to_the_front() {
+    let mut desk = desk();
+    desk.state().after_write = Some(Box::new(|state| state.in_front = false));
+    desk.refuses(&reply(), ErrorCode::Busy);
     assert!(desk.state().is_clean() && desk.state().keys.is_empty());
 }
 
@@ -397,11 +494,7 @@ fn says_which_features_work_and_why_others_do_not() {
     assert!(states.iter().all(|state| state.available && state.reason.is_none()));
 
     whole.state().on_console = false;
-    let off: Vec<_> = whole.driver.features().into_iter().filter(|state| !state.available).collect();
-    let features: Vec<_> = off.iter().map(|state| state.feature).collect();
-    let keys = [Feature::ReactEmoji, Feature::Reply, Feature::GroupName, Feature::GroupMembers];
-    assert_eq!(features, keys);
-    assert!(off.iter().all(|state| state.reason.as_ref().unwrap().contains("display")));
+    assert!(whole.driver.features().iter().all(|state| state.available));
 
     type Change = fn(&mut State);
     let breaks: [(Change, &str); 4] = [
@@ -506,7 +599,7 @@ fn leaves_what_somebody_else_opened() {
                     let free = state.menu.is_none() && state.sheet.is_none() && state.picker.is_none();
                     if free && state.editing.is_none() && state.addressing.is_none() {
                         opens(state);
-                        state.in_front = true;
+                        state.is_used();
                         state.log.push("somebody".into());
                     }
                 });

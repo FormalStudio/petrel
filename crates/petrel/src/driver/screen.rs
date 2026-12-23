@@ -35,18 +35,39 @@ pub struct Node<E> {
     pub identifier: String,
 }
 
-/// Everything in an element and itself, top to bottom, without the commands of the menu bar.
+/// Everything in an element and itself, top to bottom, without the commands of the menu bar and the
+/// thousands of emoji in the list of all of them: looking at those takes seconds.
 pub fn everything<E: Element>(root: &E) -> Read<Vec<Node<E>>> {
     let mut found = Vec::new();
-    let mut left = vec![root.clone()];
-    while let Some(element) = left.pop() {
+    let mut left = vec![(root.clone(), false)];
+    while let Some((element, in_popover)) = left.pop() {
         let role = element.role()?;
         if role == "AXMenuBar" {
             continue;
         }
         let identifier = element.identifier()?;
-        left.extend(element.children()?.into_iter().rev());
+        let in_popover = in_popover || role == "AXPopover";
+        if !(in_popover && role == "AXTable") {
+            left.extend(element.children()?.into_iter().rev().map(|child| (child, in_popover)));
+        }
         found.push(Node { element, role, identifier });
+    }
+    Ok(found)
+}
+
+/// The first ones with that role, looking no further.
+pub fn first<E: Element>(root: &E, role: &str, most: usize) -> Read<Vec<E>> {
+    let mut found = Vec::new();
+    let mut left = vec![root.clone()];
+    while let Some(element) = left.pop() {
+        if element.role()? == role {
+            found.push(element);
+            if found.len() == most {
+                break;
+            }
+            continue;
+        }
+        left.extend(element.children()?.into_iter().rev());
     }
     Ok(found)
 }

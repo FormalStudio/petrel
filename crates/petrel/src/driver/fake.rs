@@ -48,7 +48,7 @@ pub enum Sheet {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Picker {
     pub query: String,
-    pub chosen: bool,
+    pub chosen: Option<usize>,
     pub asks_tone: bool,
 }
 
@@ -77,8 +77,14 @@ pub struct State {
     pub reads_disk: bool,
     pub on_console: bool,
     pub in_front: bool,
+    pub comes_forward: bool,
+    /// Whether an address that is added is on iMessage.
+    pub registered: bool,
+    /// How often it was brought to the front and did not go back.
+    pub forward: i32,
     pub left_front: Option<Duration>,
     pub input: Option<Duration>,
+    pub click: Option<Duration>,
     pub pointer: (f64, f64),
     pub windows: usize,
     pub link_takes: Duration,
@@ -125,6 +131,19 @@ impl State {
 
     pub fn after(&mut self, time: Duration, work: impl FnOnce(&mut Self) + 'static) {
         self.later.push((self.clock + time, Box::new(work)));
+    }
+
+    /// Somebody types, in whatever is in front.
+    pub fn is_typed(&mut self, text: &str) {
+        self.input = Some(self.clock);
+        if self.in_front {
+            self.chat().draft.push_str(text);
+        }
+    }
+
+    /// Somebody uses Messages from now on.
+    pub fn is_used(&mut self) {
+        (self.in_front, self.input, self.click) = (true, Some(self.clock), Some(self.clock));
     }
 
     pub fn opens_sheet(&mut self, sheet: Sheet) {
@@ -187,7 +206,7 @@ impl State {
         let value = value.replace("%2C", ",");
         self.log.push(format!("link {name}"));
         let known = self.chats.iter().find(|chat| self.knows_addresses && chat.guid.ends_with(&format!(";{value}")));
-        if name == "addresses" && known.is_none() {
+        if name == "addresses" && known.is_none() && self.link_opens.is_none() {
             self.addressing = Some(value.split(',').map(str::to_owned).collect());
             return;
         }
@@ -208,13 +227,14 @@ impl State {
         }
     }
 
-    fn press(&mut self, key: Key) {
+    pub fn press(&mut self, key: Key) {
         self.keys.push(key);
         if let Some(picker) = &mut self.picker {
             match key {
-                Key::Down => picker.chosen = true,
-                Key::Return if picker.chosen && self.asks_tone => picker.asks_tone = true,
-                Key::Return if picker.chosen => self.pick(),
+                Key::Down => picker.chosen = Some(picker.chosen.map_or(0, |place| place + 2)),
+                Key::Right => picker.chosen = picker.chosen.map(|place| place + 1),
+                Key::Return if picker.chosen.is_some() && self.asks_tone => picker.asks_tone = true,
+                Key::Return if picker.chosen.is_some() => self.pick(),
                 Key::Escape => self.picker = None,
                 _ => {}
             }
@@ -235,7 +255,8 @@ impl State {
     }
 
     fn pick(&mut self) {
-        let emoji = found(&self.picker.take().unwrap().query).unwrap();
+        let picker = self.picker.take().unwrap();
+        let emoji = found(&picker.query).remove(picker.chosen.unwrap_or(0));
         self.log.push(format!("emoji {emoji}"));
     }
 
@@ -279,8 +300,12 @@ impl State {
     }
 }
 
-fn found(query: &str) -> Option<String> {
-    emojis::iter().find(|emoji| !query.is_empty() && emoji.name() == query).map(|emoji| emoji.as_str().to_owned())
+fn found(query: &str) -> Vec<String> {
+    if query == "crab" {
+        return ["♋️", "🐚", "🐙", "🦀"].map(str::to_owned).into();
+    }
+    let named = emojis::iter().filter(|emoji| !query.is_empty() && emoji.name() == query);
+    named.map(|emoji| emoji.as_str().to_owned()).collect()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -311,6 +336,7 @@ pub enum Id {
     Person(String),
     Popover,
     Search,
+    Results,
     Found(String),
 }
 
@@ -393,12 +419,15 @@ impl FakeElement {
             },
             Id::Popover => {
                 let picker = state.picker.as_ref().unwrap();
-                let mut parts = vec![Id::Search];
-                parts.extend(found(&picker.query).map(Id::Found));
+                let mut parts = vec![Id::Search, Id::Results];
                 if picker.asks_tone {
                     parts.extend(["👋", "👋🏻", "👋🏼", "👋🏽", "👋🏾", "👋🏿"].map(Id::Button));
                 }
                 parts
+            }
+            Id::Results => {
+                let query = state.picker.as_ref().map(|picker| picker.query.clone());
+                found(&query.unwrap_or_default()).into_iter().map(Id::Found).collect()
             }
             _ => vec![],
         }
@@ -422,6 +451,7 @@ impl Element for FakeElement {
                 Id::Item(_) => "AXMenuItem",
                 Id::Sheet(_) => "AXSheet",
                 Id::Popover => "AXPopover",
+                Id::Results => "AXCell",
                 Id::Found(_) => "AXUnknown",
                 _ => "AXGroup",
             }
@@ -449,8 +479,11 @@ impl Element for FakeElement {
             },
             ("AXTitle", Id::Button(name) | Id::SheetButton(name)) => (*name).into(),
             ("AXDescription", Id::Title) => state.chat().name.clone(),
-            ("AXDescription", Id::Token(address) | Id::SheetToken(address)) => format!("{address}, iMessage"),
+            ("AXDescription", Id::Token(address) | Id::SheetToken(address)) => {
+                format!("{address}, {}", if state.registered { "iMessage" } else { "Not registered" })
+            }
             ("AXDescription", Id::Found(emoji)) => emoji.clone(),
+            ("AXDescription", Id::Results) => "Search Results".into(),
             ("AXDescription", Id::Bubble(guid)) => {
                 let line = state.line(guid).ok_or(Unreadable)?;
                 format!("{}, {}, {}", if line.from_me { "Your iMessage" } else { "Ana" }, line.text, line.time)
@@ -516,6 +549,11 @@ impl Element for FakeElement {
             Id::Transcript => (300.0, 1000.0),
             _ => (0.0, 1300.0),
         };
+        // Two on a row.
+        if let (Id::Found(emoji), Some(picker)) = (&self.id, &state.picker) {
+            let place = found(&picker.query).iter().position(|found| found == emoji).ok_or(Unreadable)?;
+            return Ok(Rect { x: (place % 2 * 50) as f64, y: (place / 2 * 50) as f64, width: 40.0, height: 40.0 });
+        }
         Ok(Rect { x, y: 0.0, width, height: 800.0 })
     }
 
@@ -664,8 +702,12 @@ impl FakeMac {
             reads_disk: true,
             on_console: true,
             in_front: false,
+            comes_forward: true,
+            registered: true,
+            forward: 0,
             left_front: None,
             input: None,
+            click: None,
             pointer: (-1.0, -1.0),
             windows: 1,
             link_takes: Duration::from_millis(250),
@@ -735,8 +777,31 @@ impl System for FakeMac {
         let state = self.state.borrow();
         state.input.map_or(Duration::MAX, |at| state.clock - at)
     }
+    fn since_click(&self) -> Duration {
+        let state = self.state.borrow();
+        state.click.map_or(Duration::MAX, |at| state.clock - at)
+    }
     fn pointer(&self) -> (f64, f64) {
         self.state.borrow().pointer
+    }
+    fn come_forward(&self) {
+        let mut state = self.state.borrow_mut();
+        state.menu = None;
+        if state.comes_forward {
+            state.in_front = true;
+        }
+        state.forward += 1;
+    }
+    fn step_back(&self) -> bool {
+        let mut state = self.state.borrow_mut();
+        state.in_front = false;
+        state.forward -= 1;
+        true
+    }
+    fn stay_in_front(&self) {
+        let mut state = self.state.borrow_mut();
+        state.left_front = Some(state.clock);
+        state.forward -= 1;
     }
     fn open(&self, link: &str) {
         let mut state = self.state.borrow_mut();
@@ -748,10 +813,10 @@ impl System for FakeMac {
     }
     fn press(&self, key: Key) -> bool {
         let mut state = self.state.borrow_mut();
-        if state.on_console {
+        if state.in_front {
             state.press(key);
         }
-        state.on_console
+        state.in_front
     }
     fn time_of_day(&self, millis: i64) -> String {
         format!("{:02}:{:02}", millis / 3_600_000 % 24, millis / 60_000 % 60)

@@ -2,13 +2,14 @@
 //! wrong before the last button leaves everything as it was.
 
 use std::cell::{Cell, RefCell};
+use std::iter::repeat_n;
 use std::time::Duration;
 
-use petrel_proto::{Chat, ErrorCode, Feature, FeatureState, Message, ReactionKind};
+use petrel_proto::{Chat, ErrorCode, FeatureState, Message, ReactionKind};
 
 use super::screen::{
-    Node, Screen, Sought, Trouble, chat_identifier, chat_in_item, everything, named_buttons, normalized, recipients,
-    refuse, same_chat, same_emoji, shows_address,
+    Node, Screen, Sought, Trouble, chat_identifier, chat_in_item, everything, first, named_buttons, normalized,
+    recipients, refuse, same_chat, same_emoji, shows_address,
 };
 use super::system::{Element, Key, NoDiskAccess, Read, System};
 use super::{Action, Driver, Refusal, states};
@@ -18,6 +19,8 @@ use super::{Action, Driver, Refusal, states};
 const ACTION: Duration = Duration::from_secs(10);
 const WHOLE: Duration = Duration::from_secs(14);
 const PATIENCE: Duration = Duration::from_secs(5);
+/// How much of that time has to be left to bring Messages to the front and use it there.
+const FORWARD: Duration = Duration::from_secs(3);
 /// How long an open menu may take to show all of its items.
 const MENU: Duration = Duration::from_millis(1500);
 const STEP: Duration = Duration::from_millis(100);
@@ -40,12 +43,13 @@ const NEW_MESSAGE: &str = "CKConversationListNewMessageCell";
 const TYPING: &str = " ";
 
 const BUSY: &str = "Messages is being used on the Mac";
+const NO_FIELD: &str = "the conversation in Messages on the Mac has no field for a message";
 const DRAFT: &str = "a message is being written in Messages on the Mac";
 const NOT_CERTAIN: &str = "the message could not be told apart with certainty in Messages on the Mac";
 const NO_CHAT: &str = "Messages did not open the conversation";
 const NO_MENU: &str = "Messages did not open the menu";
 const NOT_OFFERED: &str = "Messages does not offer that for the message";
-const NOT_ON_DISPLAY: &str = "this works only while this user's desktop is the one on the display of the Mac";
+const NOT_IN_FRONT: &str = "Messages did not come to the front on the Mac";
 const NOT_THIS_CHAT: &str = "the conversation could not be told apart with certainty in Messages on the Mac";
 const NOT_FINISHED: &str = "Messages on the Mac is waiting for somebody to finish something";
 const NO_TEXT: &str = "Messages did not take the text";
@@ -88,11 +92,14 @@ struct Typing {
 pub struct Messages<S: System> {
     mac: S,
     until: Cell<Duration>,
+    stop: Cell<Duration>,
     /// Whether the last button was pressed.
     acted: Cell<bool>,
     /// What this action opened, and the element it turned out to be.
     opened: RefCell<Vec<(Thing, Option<S::Element>)>>,
     typing: RefCell<Option<Typing>>,
+    /// When this action brought Messages to the front.
+    in_front: Cell<Option<Duration>>,
     /// When a chat was opened whose conversation did not get into the window while that was looked at.
     lags_since: Cell<Option<Duration>>,
 }
@@ -100,17 +107,14 @@ pub struct Messages<S: System> {
 impl<S: System> Driver for Messages<S> {
     fn features(&mut self) -> Vec<FeatureState> {
         let obstacle = self.obstacle();
-        let on_display = self.mac.on_console();
-        states(|feature| {
-            let needs_keys =
-                matches!(feature, Feature::Reply | Feature::ReactEmoji | Feature::GroupName | Feature::GroupMembers);
-            obstacle.clone().or_else(|| (needs_keys && !on_display).then(|| NOT_ON_DISPLAY.into()))
-        })
+        states(|_| obstacle.clone())
     }
 
     fn perform(&mut self, action: &Action) -> Result<(), Refusal> {
         self.begin();
-        self.act(action).map_err(|trouble| {
+        let done = self.act(action);
+        self.step_back();
+        done.map_err(|trouble| {
             let mut refusal = match trouble {
                 Trouble::Refused(refusal) => refusal,
                 Trouble::Unreadable => Refusal::new(ErrorCode::Failed, "Messages on the Mac could not be read"),
@@ -136,9 +140,11 @@ impl<S: System> Messages<S> {
         Self {
             mac,
             until: Cell::default(),
+            stop: Cell::default(),
             acted: Cell::default(),
             opened: RefCell::default(),
             typing: RefCell::default(),
+            in_front: Cell::default(),
             lags_since: Cell::default(),
         }
     }
@@ -148,7 +154,16 @@ impl<S: System> Messages<S> {
         self.acted.set(false);
         self.opened.borrow_mut().clear();
         self.until.set(start + ACTION);
+        self.stop.set(start + WHOLE);
         self.mac.stop_at(start + WHOLE);
+    }
+
+    /// Time to put things back, also after an action that used up its own on a slow Mac.
+    fn time_to_tidy(&self) {
+        let until = self.mac.now() + Duration::from_secs(3);
+        self.until.set(self.until.get().max(until));
+        self.stop.set(self.stop.get().max(until));
+        self.mac.stop_at(self.stop.get());
     }
 
     /// What stands in the way of everything, without a look at Messages itself.
@@ -171,13 +186,6 @@ impl<S: System> Messages<S> {
     fn act(&self, action: &Action) -> Done {
         if let Some(reason) = self.obstacle() {
             return refuse(ErrorCode::Unavailable, &reason);
-        }
-        let needs_keys = matches!(
-            action,
-            Action::Reply { .. } | Action::Compose { .. } | Action::Rename { .. } | Action::AddMember { .. }
-        );
-        if needs_keys {
-            self.on_display()?;
         }
         match action {
             Action::React { message, part, kind, emoji, on } => match (tapback(*kind), kind, emoji) {
@@ -232,7 +240,10 @@ impl<S: System> Messages<S> {
             if !on {
                 return Ok(());
             }
-            self.on_display()?;
+            // The menu closes when Messages comes to the front.
+            self.close_menu()?;
+            self.come_forward()?;
+            let screen = self.open_menu(message, sought, bubble, "add_emoji_as_tapback")?;
             self.alone(&message.chat, &screen, "")?;
             let more = self.item(&screen, "add_emoji_as_tapback")?;
             self.press_opening(Thing::Picker, &more, "Messages did not open its list of emoji")?;
@@ -240,7 +251,8 @@ impl<S: System> Messages<S> {
         })
     }
 
-    /// Pressing an emoji in the list does nothing, so the keyboard has to choose the first one found.
+    /// Pressing an emoji in the list does nothing, so the keyboard has to choose it: down goes to the first one
+    /// found, and right to the next. Six are on a row.
     fn pick_emoji(&self, chat: &str, emoji: &emojis::Emoji) -> Done {
         let search = self.wait("Messages did not open its list of emoji", emoji_search)?;
         let base = emoji.with_skin_tone(emojis::SkinTone::Default).unwrap_or(emoji);
@@ -248,20 +260,31 @@ impl<S: System> Messages<S> {
         if !search.write(base.name()) {
             return refuse(ErrorCode::Failed, "Messages did not search its list of emoji");
         }
-        let mut before = false;
+        let mut before = vec![];
         // It shows people in the skin tone they were last used in.
-        self.wait("Messages does not find that emoji", |screen| {
-            let now = emoji_search(screen)?.is_some_and(|field| field == search)
-                && screen.has_keyboard(&search)?
-                && first_emoji(screen)?.is_some_and(|first| same_emoji(&first, emoji.as_str()));
-            Ok((std::mem::replace(&mut before, now) && now).then_some(()))
+        let (rows, down, right) = self.wait("Messages does not find that emoji", |screen| {
+            if emoji_search(screen)?.is_none_or(|field| field != search) || !screen.has_keyboard(&search)? {
+                return Ok(None);
+            }
+            let rows = found_emoji(screen)?;
+            if std::mem::replace(&mut before, rows.clone()) != rows {
+                return Ok(None);
+            }
+            let place = rows
+                .iter()
+                .enumerate()
+                .find_map(|(down, row)| Some((down, row.iter().position(|found| same_emoji(found, emoji.as_str()))?)));
+            Ok(place.map(|(down, right)| (rows, down, right)))
         })?;
         self.key(Key::Down)?;
         self.mac.sleep(SETTLE);
         let screen = self.screen()?;
         self.nobody(chat, &screen)?;
-        if !first_emoji(&screen)?.is_some_and(|first| same_emoji(&first, emoji.as_str())) {
+        if found_emoji(&screen)? != rows {
             return refuse(ErrorCode::Failed, "Messages does not find that emoji");
+        }
+        for key in repeat_n(Key::Down, down).chain(repeat_n(Key::Right, right)) {
+            self.key(key)?;
         }
         self.last_key()?;
         let mut toned = false;
@@ -313,11 +336,16 @@ impl<S: System> Messages<S> {
     ) -> Done {
         let text = &line_breaks(text);
         self.alone(chat, &self.screen()?, "")?;
+        self.come_forward()?;
+        self.alone(chat, &self.screen()?, "")?;
         // Messages can make something else of it.
         let mut held = String::new();
+        let mut was_written = false;
         let sent = (|| {
             let taken = field.write(text);
-            held = field.value().unwrap_or_default();
+            let value = field.value();
+            was_written = value.as_ref().map_or(taken, |value| !value.is_empty());
+            held = value.unwrap_or_default();
             if !taken {
                 return refuse(ErrorCode::Failed, NO_TEXT);
             }
@@ -332,7 +360,6 @@ impl<S: System> Messages<S> {
                 return refuse(ErrorCode::Failed, NO_TEXT);
             }
             self.alone(chat, &screen, text)?;
-            // The Send command in the menu bar stays off while Messages is not in front.
             self.last_key()?;
             self.wait("Messages did not send the text", |screen| {
                 let Some(field) = screen.field() else { return Ok(None) };
@@ -341,21 +368,28 @@ impl<S: System> Messages<S> {
         })();
         let Err(trouble) = sent else { return Ok(()) };
         self.until.set(self.until.get() + Duration::from_secs(2));
-        if self.take_back(chat, &[text.as_str(), &held]) {
+        if self.take_back(chat, &[text.as_str(), &held], was_written) {
             return Err(trouble);
         }
-        let why = "the text was not sent and is still in the message field on the Mac";
-        refuse(if self.acted.get() { ErrorCode::Failed } else { ErrorCode::Busy }, why)
+        if self.acted.get() {
+            return refuse(
+                ErrorCode::Failed,
+                "it is not certain whether the text was sent, look at the chat on the Mac",
+            );
+        }
+        refuse(ErrorCode::Busy, "the text was not sent and is still in the message field on the Mac")
     }
 
     /// Takes the text out of the field, and says whether it is certain to be gone. Messages keeps what
     /// is in the field as the draft of its chat, and a field of a chat that is no longer open takes a
     /// new value without passing it on. So only the open field counts, in the right chat.
-    fn take_back(&self, chat: &str, texts: &[&str]) -> bool {
+    fn take_back(&self, chat: &str, texts: &[&str], was_written: bool) -> bool {
+        let cleared_here = Cell::new(false);
         let is_empty = || -> Done<bool> {
             let Some(field) = self.screen()?.field() else { return Ok(false) };
             let value = field.value()?;
             if !value.is_empty() && texts.contains(&value.as_str()) {
+                cleared_here.set(true);
                 field.write("");
             }
             self.mac.sleep(STEP);
@@ -363,8 +397,10 @@ impl<S: System> Messages<S> {
         };
         let mut asked = false;
         while self.mac.now() < self.until.get() {
+            self.give_way();
             let cleared = is_empty().unwrap_or(false);
             if cleared && self.is_open(chat).unwrap_or(false) && is_empty().unwrap_or(false) {
+                self.acted.set(self.acted.get() || was_written && !cleared_here.get());
                 return self.is_open(chat).unwrap_or(false);
             }
             let away = !chat.starts_with(NEW_MESSAGE) && matches!(self.is_open(chat), Ok(false));
@@ -374,6 +410,7 @@ impl<S: System> Messages<S> {
             }
             self.mac.sleep(STEP);
         }
+        self.acted.set(self.acted.get() || was_written && !cleared_here.get());
         false
     }
 
@@ -578,6 +615,12 @@ impl<S: System> Messages<S> {
                     // The window does not say whose field it shows, and may still show another's.
                     return refuse(ErrorCode::Ambiguous, "there is a conversation with that address already");
                 }
+                let is_another = |open: &str| !back.as_ref().is_some_and(|back| same_chat(open, back));
+                if addresses.len() > 1
+                    && chat_in_item(&item).is_some_and(|open| open.contains(";+;") && is_another(open))
+                {
+                    return refuse(ErrorCode::Ambiguous, "there is a group with these addresses already");
+                }
                 if !item.starts_with(NEW_MESSAGE) || !addressed(&screen.recipients()?, addresses) {
                     return Ok(None);
                 }
@@ -606,6 +649,8 @@ impl<S: System> Messages<S> {
             let Some(title) = screen.with_identifier("ConversationTitle") else {
                 return refuse(ErrorCode::Failed, NOT_OPENED);
             };
+            self.alone(&chat.guid, &screen, "")?;
+            self.come_forward()?;
             self.alone(&chat.guid, &screen, "")?;
             self.certain(chat, &screen)?;
             self.press_menu(&title)?;
@@ -660,6 +705,8 @@ impl<S: System> Messages<S> {
                 return refuse(ErrorCode::Failed, NOT_OFFERED);
             }
             self.alone(&chat.guid, &screen, "")?;
+            self.come_forward()?;
+            self.alone(&chat.guid, &screen, "")?;
             self.certain(chat, &screen)?;
             self.press_opening(Thing::Sheet, add, NOT_OFFERED)?;
             let field = self.wait(NOT_OFFERED, |screen| {
@@ -684,6 +731,19 @@ impl<S: System> Messages<S> {
                 }
                 let mut add = named_buttons(&nodes, "Add")?;
                 Ok(if add.len() == 1 && add[0].enabled()? { add.pop() } else { None })
+            })?;
+            // As with a new message, that can come before Messages knows better.
+            let patience = self.mac.now() + Duration::from_secs(3);
+            self.wait(NOT_TAKEN, |screen| {
+                let Some(sheet) = screen.sheet() else { return Ok(None) };
+                let shown = recipients(&everything(&sheet)?)?;
+                if !shown.iter().any(|shown| shown.ends_with("Not registered")) {
+                    return Ok(Some(()));
+                }
+                if self.mac.now() > patience {
+                    return refuse(ErrorCode::Invalid, "that address is not on iMessage");
+                }
+                Ok(None)
             })?;
             self.still(chat, &self.screen()?)?;
             self.press_last(&add, "Messages did not add them")?;
@@ -873,6 +933,7 @@ impl<S: System> Messages<S> {
             }
             let done = work();
             if !were_open {
+                self.time_to_tidy();
                 self.tidy();
                 if let Ok(screen) = self.screen()
                     && screen.with_identifier(DETAILS).is_some()
@@ -887,12 +948,58 @@ impl<S: System> Messages<S> {
 
     // Pressing
 
-    fn on_display(&self) -> Done {
-        if self.mac.on_console() { Ok(()) } else { refuse(ErrorCode::Unavailable, NOT_ON_DISPLAY) }
+    /// Keys only reach Messages in front. Whoever is typing somewhere else would then type in it, so this
+    /// waits for nobody to use the Mac. It comes as late as it can: a chat that is open in front is read.
+    fn come_forward(&self) -> Done {
+        if self.in_front.get().is_some() {
+            return Ok(());
+        }
+        if self.mac.since_input() < RECENTLY {
+            return refuse(ErrorCode::Busy, "the Mac is being used");
+        }
+        if self.mac.now() + FORWARD > self.until.get() {
+            return refuse(ErrorCode::Failed, "Messages on the Mac is too slow");
+        }
+        self.in_front.set(Some(self.mac.now()));
+        self.mac.come_forward();
+        self.wait(NOT_IN_FRONT, |screen| Ok((screen.app.flag("AXFrontmost")? == Some(true)).then_some(())))?;
+        self.mac.sleep(SETTLE);
+        Ok(())
+    }
+
+    /// Steps back at once when somebody starts to use the Mac: what they type belongs to the program that
+    /// was in front, and in Messages their Return would send it.
+    fn give_way(&self) -> bool {
+        let is_used =
+            self.in_front.get().is_some_and(|since| self.mac.since_input() < self.mac.now().saturating_sub(since));
+        if is_used {
+            self.step_back();
+        }
+        is_used
+    }
+
+    fn step_back(&self) {
+        let Some(since) = self.in_front.take() else { return };
+        let clicked = self.mac.since_click() < self.mac.now().saturating_sub(since);
+        let pointed_at =
+            |screen: &Screen<S::Element>| screen.window.frame().is_ok_and(|window| window.contains(self.mac.pointer()));
+        // A look takes long in a slow Messages, and until then what somebody types goes to it.
+        if clicked && self.settled(|| self.screen()).is_ok_and(|screen| pointed_at(&screen)) {
+            return self.mac.stay_in_front();
+        }
+        if self.mac.step_back() {
+            // Accessibility can be behind with it, and then it looks as if somebody was there.
+            let start = self.mac.now();
+            while self.mac.now() < start + Duration::from_secs(1)
+                && self.mac.messages().is_some_and(|app| app.flag("AXFrontmost").is_ok_and(|front| front == Some(true)))
+            {
+                self.mac.sleep(STEP);
+            }
+        }
     }
 
     fn key(&self, key: Key) -> Done {
-        if self.mac.press(key) { Ok(()) } else { refuse(ErrorCode::Unavailable, NOT_ON_DISPLAY) }
+        if self.mac.press(key) { Ok(()) } else { refuse(ErrorCode::Busy, NOT_IN_FRONT) }
     }
 
     /// Return, where that is what does it.
@@ -1012,6 +1119,10 @@ impl<S: System> Messages<S> {
 
     fn somebody_is_here(&self, screen: &Screen<S::Element>) -> Read<bool> {
         let used = self.mac.since_input() < RECENTLY;
+        // The keys of the driver do not count as input.
+        if self.in_front.get().is_some() {
+            return Ok(used);
+        }
         let in_front = screen.app.flag("AXFrontmost")?.unwrap_or(false);
         // A window can be scrolled without coming to the front.
         let pointed_at = used && screen.window.frame()?.contains(self.mac.pointer());
@@ -1043,7 +1154,7 @@ impl<S: System> Messages<S> {
                 }
             }
             Some(_) => return refuse(ErrorCode::Busy, DRAFT),
-            None => return refuse(ErrorCode::Busy, BUSY),
+            None => return refuse(ErrorCode::Busy, NO_FIELD),
         }
         self.nobody(chat, screen)
     }
@@ -1072,9 +1183,15 @@ impl<S: System> Messages<S> {
         {
             self.end_typing()?;
         }
-        let screen = self.settled(|| self.screen())?;
+        let mut screen = self.settled(|| self.screen())?;
         if screen.is_occupied()? {
             return refuse(ErrorCode::Busy, NOT_FINISHED);
+        }
+        // The conversation is gone for a moment after the list of emoji closed.
+        let start = self.mac.now();
+        while screen.field().is_none() && self.mac.now() < start + Duration::from_secs(1) {
+            self.mac.sleep(STEP);
+            screen = self.settled(|| self.screen())?;
         }
         let Some(item) = self.open_item()? else { return refuse(ErrorCode::Busy, NO_CHAT) };
         let Some(chat) = chat_in_item(&item) else {
@@ -1103,8 +1220,9 @@ impl<S: System> Messages<S> {
 
     fn go_back(&self, back: &Option<String>) {
         // What was opened here goes away even in front of somebody.
-        self.until.set(self.until.get().max(self.mac.now() + Duration::from_secs(3)));
+        self.time_to_tidy();
         self.tidy();
+        self.step_back();
         let _ = (|| -> Done {
             let Some(item) = self.open_item()? else { return Ok(()) };
             let open = chat_in_item(&item).unwrap_or(&item);
@@ -1129,8 +1247,10 @@ impl<S: System> Messages<S> {
 
     /// Closes what an action that stopped halfway left open, and nothing that somebody else opened.
     fn tidy(&self) {
+        self.give_way();
         let start = self.mac.now();
         while self.mac.now() < start + Duration::from_secs(2) {
+            self.give_way();
             let is_late = self.mac.now() > start + Duration::from_secs(1);
             match self.screen().and_then(|screen| self.close_last(&screen, is_late)) {
                 Ok(true) => break,
@@ -1173,7 +1293,9 @@ impl<S: System> Messages<S> {
                 }
                 match screen.buttons("Close custom emoji picker")?.first() {
                     Some(close) if screen.popover().is_none() => drop(close.perform("AXPress")),
-                    _ => drop(self.mac.press(Key::Escape)),
+                    // Without a window in front there is no key to give.
+                    _ if self.mac.press(Key::Escape) => {}
+                    _ => drop(screen.popover().map(|popover| popover.perform("AXCancel"))),
                 }
                 self.mac.sleep(SETTLE);
             }
@@ -1379,6 +1501,9 @@ impl<S: System> Messages<S> {
                 Err(Trouble::Unreadable) => true,
                 Err(refused) => return Err(refused),
             };
+            if self.give_way() && !self.acted.get() {
+                return refuse(ErrorCode::Busy, "the Mac is being used");
+            }
             if self.mac.now() >= until {
                 return if unreadable { Err(Trouble::Unreadable) } else { refuse(ErrorCode::Failed, why) };
             }
@@ -1489,10 +1614,26 @@ fn emoji_search<E: Element>(screen: &Screen<E>) -> Done<Option<E>> {
 }
 
 /// The first emoji the search found.
-fn first_emoji<E: Element>(screen: &Screen<E>) -> Read<Option<String>> {
-    let Some(popover) = screen.popover() else { return Ok(None) };
-    let found = everything(&popover)?.into_iter().find(|node| node.role == "AXUnknown");
-    found.map(|node| node.element.label()).transpose()
+/// The first rows of what the list of emoji found.
+fn found_emoji<E: Element>(screen: &Screen<E>) -> Read<Vec<Vec<String>>> {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let Some(popover) = screen.popover() else { return Ok(rows) };
+    // Until it has searched, this is the first of thousands.
+    let cells = first(&popover, "AXCell", 1)?;
+    let [cell] = cells.as_slice() else { return Ok(rows) };
+    if !cell.label()?.starts_with("Search Result") {
+        return Ok(rows);
+    }
+    let mut top = None;
+    for emoji in first(cell, "AXUnknown", 24)? {
+        let (y, emoji) = (Some(emoji.frame()?.y), emoji.label()?);
+        match rows.last_mut() {
+            Some(row) if top == y => row.push(emoji),
+            _ => rows.push(vec![emoji]),
+        }
+        top = y;
+    }
+    Ok(rows)
 }
 
 /// The field and the send button of the message that is being edited.

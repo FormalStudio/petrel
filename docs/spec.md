@@ -150,7 +150,9 @@ System Settings. Its rules, in order of importance:
    Messages has that chat open (it records it in its `CKLastSelectedItemIdentifier` preference) and
    that exactly one bubble matches the message's text, side and time. Otherwise it refuses.
 2. **Never disturb a person.** It refuses while Messages is in front, or was used in the last
-   15 s, or holds a draft.
+   15 s, or holds a draft. Keys only reach Messages in front, so for what needs them Petrel brings it there
+   and puts back what was in front before. It refuses that while somebody uses the Mac at all, and steps
+   back at once when somebody starts to.
 3. **Say what happened.** Afterwards the result is read from chat.db. An action is done when the
    database says so.
 
@@ -160,8 +162,7 @@ using the Mac under their own account.
 ## Features
 
 How each feature works, and its state in this version. "Database", "script" and "driver" are the
-three ways above. "Only on display" needs the keyboard, so it works while the owner's desktop is the one on
-the display of the Mac.
+three ways above. "With keys" is what refuses while somebody uses the Mac.
 
 | Feature | How | State |
 | --- | --- | --- |
@@ -177,13 +178,14 @@ the display of the Mac.
 | Send text and files, to a chat or an address | script | done |
 | Send later | journal and script | done |
 | Webhooks | journal | done |
-| Tapbacks and emoji reactions, sent | driver, a new emoji only on display | done |
-| Replies, sent | driver, only on display | built, not tried live |
+| Tapbacks and emoji reactions, sent | driver, a new emoji with keys | done |
+| Replies, sent | driver, with keys | done |
 | Edit and unsend | driver | done |
 | Mark read | driver | done |
 | Mark unread | driver | done |
 | Typing indicator, sent | driver | done |
-| New group, group name, new members | driver, only on display | built, not tried live |
+| New group, group name | driver, with keys | done |
+| New members | driver, with keys | built, tried live up to the last button |
 | Remove a member, leave a group | driver | built, not tried live |
 | Delete a chat | driver | done |
 | Notify Anyway | driver | built, not tried live |
@@ -292,7 +294,7 @@ events, each `{"seq", "type", …}`:
 | `scheduled` | The list of scheduled messages changed |
 | `send` | A send changed state |
 | `link` | The connection to Apple went down or came back. Not numbered |
-| `features` | A permission was given or taken away, or somebody else is on the display. The whole list, as in `/v1/info`. Not numbered |
+| `features` | A permission was given or taken away. The whole list, as in `/v1/info`. Not numbered |
 | `typing` | Not numbered: it means nothing later |
 
 A reaction is no message of its own. It arrives as `message_changed` on the message it is on, with
