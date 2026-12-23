@@ -3,37 +3,150 @@
 
 use petrel_proto::{Chat, ErrorCode, Feature, FeatureState, Message, ReactionKind};
 
+#[cfg(test)]
+mod fake;
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg(any(target_os = "macos", test))]
+mod messages;
+#[cfg(any(target_os = "macos", test))]
+mod screen;
+#[cfg(any(target_os = "macos", test))]
+mod system;
+#[cfg(test)]
+mod tests;
+
+/// Everything a driver does, on whatever Mac it is.
+const FEATURES: [Feature; 14] = [
+    Feature::NewChat,
+    Feature::React,
+    Feature::ReactEmoji,
+    Feature::Reply,
+    Feature::Edit,
+    Feature::Unsend,
+    Feature::MarkRead,
+    Feature::MarkUnread,
+    Feature::Typing,
+    Feature::Notify,
+    Feature::GroupName,
+    Feature::GroupMembers,
+    Feature::LeaveGroup,
+    Feature::DeleteChat,
+];
+
+/// The driver of this Mac. It has to be made on the thread it is used on.
+#[cfg(target_os = "macos")]
+pub fn open() -> impl Driver {
+    messages::Messages::new(mac::ThisMac::new())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn open() -> impl Driver {
+    NoMac
+}
+
+#[cfg(not(target_os = "macos"))]
+struct NoMac;
+
+#[cfg(not(target_os = "macos"))]
+impl NoMac {
+    const REASON: &str = "this needs Messages on a Mac";
+}
+
+#[cfg(not(target_os = "macos"))]
+impl Driver for NoMac {
+    fn features(&mut self) -> Vec<FeatureState> {
+        states(|_| Some(Self::REASON.into()))
+    }
+
+    fn perform(&mut self, _: &Action) -> Result<(), Refusal> {
+        Err(Refusal::new(ErrorCode::Unavailable, Self::REASON))
+    }
+}
+
+/// Every feature, with why it does not work now when there is a reason.
+fn states(reason: impl Fn(Feature) -> Option<String>) -> Vec<FeatureState> {
+    let state = |feature| {
+        let reason = reason(feature);
+        FeatureState { feature, available: reason.is_none(), reason }
+    };
+    FEATURES.into_iter().map(state).collect()
+}
+
 /// One thing to do in Messages. The messages and chats are as chat.db had them a moment ago.
 #[derive(Clone, Debug)]
 pub enum Action {
-    React { message: Message, part: u32, kind: ReactionKind, emoji: Option<String>, on: bool },
-    Reply { message: Message, part: u32, text: String },
-    Edit { message: Message, part: u32, text: String },
-    Unsend { message: Message, part: u32 },
-    Notify { message: Message },
-    MarkRead { chat: Chat, read: bool },
-    Typing { chat: Chat, typing: bool },
+    React {
+        message: Message,
+        part: u32,
+        kind: ReactionKind,
+        emoji: Option<String>,
+        on: bool,
+    },
+    Reply {
+        message: Message,
+        part: u32,
+        text: String,
+    },
+    Edit {
+        message: Message,
+        part: u32,
+        text: String,
+    },
+    Unsend {
+        message: Message,
+        part: u32,
+    },
+    Notify {
+        message: Message,
+    },
+    MarkRead {
+        chat: Chat,
+        read: bool,
+    },
+    Typing {
+        chat: Chat,
+        typing: bool,
+    },
     /// A new group, or a chat with an address that has none yet.
-    Compose { addresses: Vec<String>, text: String },
-    Rename { chat: Chat, name: String },
-    AddMember { chat: Chat, address: String },
-    RemoveMember { chat: Chat, address: String },
-    Leave { chat: Chat },
-    Delete { chat: Chat },
+    Compose {
+        addresses: Vec<String>,
+        text: String,
+    },
+    Rename {
+        chat: Chat,
+        name: String,
+    },
+    AddMember {
+        chat: Chat,
+        address: String,
+    },
+    RemoveMember {
+        chat: Chat,
+        address: String,
+    },
+    Leave {
+        chat: Chat,
+    },
+    Delete {
+        chat: Chat,
+    },
 }
 
-/// Nothing was done, or it is not known that it was.
+/// Nothing was done, unless it says `acted`.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 #[error("{message}")]
 pub struct Refusal {
     pub code: ErrorCode,
     /// For a person. It never contains what is in a message.
     pub message: String,
+    /// The last button was pressed, so it may have been done all the same.
+    pub acted: bool,
 }
 
 impl Refusal {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self { code, message: message.into() }
+        Self { code, message: message.into(), acted: false }
     }
 }
 

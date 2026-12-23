@@ -13,6 +13,7 @@ axum = { version = "0.8.9", features = ["ws", "http2"] }
 axum-server = { version = "0.9.2", default-features = false, features = ["tls-rustls-no-provider"] }
 base64 = "0.23.1"
 clap = { version = "4.6.10", features = ["derive"] }
+emojis = "0.9.1"
 futures-util = "0.3.34"
 hmac = "0.13.0"
 libc = "0.2.192"
@@ -35,3 +36,11 @@ tower-http = { version = "0.7.1", features = ["fs", "compression-gzip", "trace"]
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 uuid = { version = "1.30.0", features = ["v4"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "libc", "NSRunningApplication", "NSWorkspace"] }
+objc2-application-services = { version = "0.3.2", default-features = false, features = ["std", "libc", "HIServices", "AXError", "AXUIElement", "AXValue", "Processes"] }
+objc2-core-foundation = "0.3.2"
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "libc", "CGEvent", "CGEventSource", "CGEventTypes", "CGRemoteOperation", "CGSession"] }
+objc2-foundation = "0.3.2"
