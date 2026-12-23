@@ -27,10 +27,65 @@ pub enum Content<'a> {
     File(&'a Path),
 }
 
+const NOT_ALLOWED: &str = "macOS does not let Petrel control Messages: allow it on the Mac in System Settings, Privacy & Security, Automation";
+
+/// Why sending does not work now, or None when it does. With `ask`, macOS may put up its question,
+/// and this returns when somebody has answered it.
+pub fn obstacle(ask: bool) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    match permission(ask) {
+        // Not running. The script starts it.
+        0 | -600 => None,
+        _ => Some(NOT_ALLOWED.to_owned()),
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = ask;
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn permission(ask: bool) -> i32 {
+    use std::ffi::c_void;
+
+    #[repr(C, packed(2))]
+    struct Desc {
+        kind: u32,
+        data: *mut c_void,
+    }
+
+    #[link(name = "CoreServices", kind = "framework")]
+    unsafe extern "C" {
+        fn AECreateDesc(kind: u32, data: *const c_void, size: isize, result: *mut Desc) -> i16;
+        fn AEDisposeDesc(desc: *mut Desc) -> i16;
+        fn AEDeterminePermissionToAutomateTarget(target: *const Desc, class: u32, id: u32, ask: u8) -> i32;
+    }
+
+    const BUNDLE: u32 = u32::from_be_bytes(*b"bund");
+    const ANY: u32 = u32::from_be_bytes(*b"****");
+    let messages = b"com.apple.MobileSMS";
+    let mut target = Desc { kind: 0, data: std::ptr::null_mut() };
+    // SAFETY: the size is the one of the bytes, and the descriptor is disposed of once it was made.
+    unsafe {
+        let made = AECreateDesc(BUNDLE, messages.as_ptr().cast(), messages.len() as isize, &raw mut target);
+        if made != 0 {
+            return made.into();
+        }
+        let answer = AEDeterminePermissionToAutomateTarget(&raw const target, ANY, ANY, ask.into());
+        AEDisposeDesc(&raw mut target);
+        answer
+    }
+}
+
 /// Longer than the script gives Messages, so that it is the script that gives up.
 const LIMIT: Duration = Duration::from_secs(30);
 
 pub async fn send(target: Target<'_>, content: Content<'_>) -> Result<(), ScriptError> {
+    // Without the permission Messages never gets the event, and the script waits for nothing.
+    if let Ok(Some(reason)) = tokio::task::spawn_blocking(|| obstacle(false)).await {
+        return Err(ScriptError::Refused(reason));
+    }
     let source = source(&target, &content);
     let refused = |error: std::io::Error| ScriptError::Refused(format!("the script did not start: {error}"));
     // Other users of the Mac can see the arguments of a program, so the text goes in through a pipe.
@@ -94,7 +149,7 @@ fn explain(error: &str) -> ScriptError {
             "macOS does not let Petrel control Messages: allow it in System Settings, Privacy & Security, Automation",
         ),
         Some(-1728) => refused("Messages does not have this chat"),
-        Some(-600 | -609 | -10810) => refused("Messages is not running"),
+        Some(-600 | -10810) => refused("Messages is not running"),
         Some(-2740 | -2741) => refused("the script is not valid"),
         Some(-1712) => ScriptError::Unclear("Messages did not answer".to_owned()),
         Some(number) => ScriptError::Unclear(format!("Messages answered with error {number}")),
@@ -118,7 +173,10 @@ mod tests {
     fn errors_say_whether_it_can_have_been_sent_and_quote_nothing() {
         let error = explain("12:40: execution error: Messages got an error: Can’t get chat id \"secret\". (-1728)\n");
         assert_eq!(error, ScriptError::Refused("Messages does not have this chat".to_owned()));
-        assert!(matches!(explain("execution error: AppleEvent timed out. (-1712)"), ScriptError::Unclear(_)));
+        // The connection is gone, which happens when Messages quits with the event in its hands.
+        for unclear in ["AppleEvent timed out. (-1712)", "Connection is invalid. (-609)"] {
+            assert!(matches!(explain(unclear), ScriptError::Unclear(_)));
+        }
         assert_eq!(explain("secret").to_string(), "Messages answered with an error");
     }
 }

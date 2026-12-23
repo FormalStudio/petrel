@@ -117,6 +117,10 @@ async fn serve(paths: Paths) -> Result<()> {
     let tls = RustlsConfig::from_config(Arc::new(identity.tls()?));
     let app = App::new(paths, journal, hands, identity.token.clone(), macos);
     app.set_link(link::read());
+    app.set_mute(script::obstacle(false));
+    let asking = app.clone();
+    // It lasts until somebody at the Mac has answered.
+    std::thread::spawn(move || asking.set_mute(script::obstacle(true)));
 
     let (stopped, has_stopped) = tokio::sync::oneshot::channel();
     let watching = app.clone();
@@ -129,6 +133,9 @@ async fn serve(paths: Paths) -> Result<()> {
             tokio::time::sleep(Duration::from_secs(15)).await;
             if let Ok(link) = tokio::task::spawn_blocking(link::read).await {
                 linked.set_link(link);
+            }
+            if let Ok(reason) = tokio::task::spawn_blocking(|| script::obstacle(false)).await {
+                linked.set_mute(reason);
             }
             let cache = linked.paths.cache.clone();
             let _ = tokio::task::spawn_blocking(move || media::trim(&cache, 1_000_000_000)).await;

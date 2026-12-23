@@ -26,6 +26,8 @@ pub struct App {
     messages: PathBuf,
     readers: Mutex<Vec<ChatDb>>,
     link: RwLock<Link>,
+    /// Why nothing can be sent.
+    mute: RwLock<Option<String>>,
     book: RwLock<Arc<Book>>,
 }
 
@@ -58,6 +60,7 @@ impl App {
             outbox: Notify::new(),
             readers: Mutex::default(),
             link: RwLock::default(),
+            mute: RwLock::default(),
             book: RwLock::default(),
         })
     }
@@ -101,6 +104,13 @@ impl App {
         }
     }
 
+    pub fn set_mute(&self, reason: Option<String>) {
+        let old = std::mem::replace(&mut *get!(self.mute.write()), reason.clone());
+        if old != reason {
+            tracing::info!(reason, "whether Messages can be asked to send changed");
+        }
+    }
+
     pub fn book(&self) -> Arc<Book> {
         get!(self.book.read()).clone()
     }
@@ -131,7 +141,8 @@ impl App {
     }
 
     fn features(&self) -> Vec<FeatureState> {
-        let on = |feature| FeatureState { feature, available: true, reason: None };
+        let mute = get!(self.mute.read()).clone();
+        let on = |feature| FeatureState { feature, available: mute.is_none(), reason: mute.clone() };
         let script = [Feature::SendText, Feature::SendFile, Feature::NewChat, Feature::Schedule].map(on);
         script.into_iter().chain(self.hands.features()).collect()
     }
