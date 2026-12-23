@@ -239,3 +239,13 @@ fn digests_change_with_receipts_and_files_only() {
     fixture.attach(b, "F", "f.txt", "text/plain", None);
     assert_ne!(after[&b], db.digests(10).unwrap()[&b]);
 }
+
+#[test]
+fn pins_are_read_from_the_preferences() {
+    let fixture = Fixture::new();
+    let folder = fixture.dir.join("Library/Preferences");
+    std::fs::create_dir_all(&folder).unwrap();
+    let pins = dict([("pD", dict([("pP", Value::Array(vec![ANA.into(), "G-1".into()]))]))]);
+    pins.to_file_binary(folder.join("com.apple.messages.pinning.plist")).unwrap();
+    assert!(fixture.open().chats().unwrap().iter().all(|chat| chat.pinned));
+}

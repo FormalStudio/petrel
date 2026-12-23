@@ -74,7 +74,13 @@ mod tests {
     #[test]
     fn a_damaged_link_is_refused() {
         let good = Pairing { address: "mac:7337".into(), token: "t".into(), fingerprint: [1; 32] }.to_string();
-        for bad in ["", "https://mac:7337/#t.00", &good[..good.len() - 1], &good.replace("mac:7337", ""), &good.replace("01", "é")] {
+        for bad in [
+            "",
+            "https://mac:7337/#t.00",
+            &good[..good.len() - 1],
+            &good.replace("mac:7337", ""),
+            &good.replace("01", "é"),
+        ] {
             assert!(bad.parse::<Pairing>().is_err(), "{bad}");
         }
     }

@@ -47,8 +47,12 @@ pub struct ChatDb {
     home: PathBuf,
 }
 
-/// The columns of a message that change after it arrived, as one number.
-pub type Digest = u64;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Known {
+    pub guid: String,
+    /// The columns that change after a message arrived, as one number.
+    pub digest: i64,
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Search {
@@ -346,14 +350,19 @@ impl ChatDb {
     // Chats
 
     pub fn chats(&self) -> Result<Vec<Chat>> {
-        self.load_chats(None)
+        self.load_chats(None, true)
+    }
+
+    /// Without their last messages.
+    pub fn bare_chats(&self) -> Result<Vec<Chat>> {
+        self.load_chats(None, false)
     }
 
     pub fn chat(&self, guid: &str) -> Result<Option<Chat>> {
-        Ok(self.load_chats(Some(guid))?.pop())
+        Ok(self.load_chats(Some(guid), true)?.pop())
     }
 
-    fn load_chats(&self, only: Option<&str>) -> Result<Vec<Chat>> {
+    fn load_chats(&self, only: Option<&str>, with_last: bool) -> Result<Vec<Chat>> {
         let mut unread = HashMap::new();
         // A message that arrived on another device after the chat was read there is read as well.
         let mut statement = self.db.prepare_cached(
@@ -389,25 +398,29 @@ impl ChatDb {
             "SELECT ROWID, guid, chat_identifier, group_id, service_name, style, display_name, is_archived, properties \
              FROM chat WHERE ?1 IS NULL OR guid = ?1 ORDER BY ROWID",
         )?;
+        let pins = self.pins();
         let mut chats: Vec<(Option<i64>, Chat)> = Vec::new();
         let mut rows = statement.query([only])?;
         while let Some(row) = rows.next()? {
             let id: i64 = row.get(0)?;
             let is_group = row.get::<_, Option<i64>>(5)? == Some(43);
             let properties: Option<Vec<u8>> = row.get(8)?;
-            let newest = last.query_row([id], |row| row.get(0)).optional()?;
+            let newest = if with_last { last.query_row([id], |row| row.get(0)).optional()? } else { None };
+            let identifier = row.get::<_, Option<String>>(2)?.unwrap_or_default();
+            let group_id = row.get::<_, Option<String>>(3)?.filter(|_| is_group);
+            let pinned = pins.contains(&identifier) || group_id.as_ref().is_some_and(|id| pins.contains(id));
             chats.push((
                 newest,
                 Chat {
                     guid: row.get(1)?,
-                    identifier: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                    group_id: row.get::<_, Option<String>>(3)?.filter(|_| is_group),
+                    identifier,
+                    group_id,
                     service: service(row.get::<_, Option<String>>(4)?.as_deref()),
                     is_group,
                     name: row.get::<_, Option<String>>(6)?.filter(|name| !name.is_empty()),
                     members: members.remove(&id).unwrap_or_default(),
                     archived: row.get::<_, Option<bool>>(7)?.unwrap_or(false),
-                    pinned: false,
+                    pinned,
                     muted: decode::muted(properties.as_deref()),
                     unread: unread.remove(&id).unwrap_or(0),
                     last_message: None,
@@ -423,6 +436,15 @@ impl ChatDb {
                 chat
             })
             .collect())
+    }
+
+    /// The pinned chats: addresses, and group ids. Messages keeps them outside the database.
+    fn pins(&self) -> HashSet<String> {
+        let path = self.home.join("Library/Preferences/com.apple.messages.pinning.plist");
+        let list = plist::Value::from_file(path).ok();
+        let list =
+            list.as_ref().and_then(|value| value.as_dictionary()?.get("pD")?.as_dictionary()?.get("pP")?.as_array());
+        list.into_iter().flatten().filter_map(|pin| Some(pin.as_string()?.to_owned())).collect()
     }
 
     // Reading a conversation
@@ -542,40 +564,45 @@ impl ChatDb {
         Ok(self.reaction_rows("m.ROWID = ?1", [row])?.pop())
     }
 
-    /// A digest of what can change in each of the newest `limit` rows.
-    pub fn digests(&self, limit: u32) -> Result<BTreeMap<i64, Digest>> {
+    /// The newest `limit` rows that are in a chat, with a digest of what can change in each.
+    pub fn digests(&self, limit: u32) -> Result<BTreeMap<i64, Known>> {
         let mut statement = self.db.prepare_cached(
-            "SELECT m.ROWID, m.date_delivered, m.date_read, m.date_edited, m.date_retracted, m.error, m.is_sent, \
+            "SELECT m.ROWID, m.guid, m.date_delivered, m.date_read, m.date_edited, m.date_retracted, m.error, m.is_sent, \
              m.was_delivered_quietly, m.did_notify_recipient, m.schedule_type, length(m.text), length(m.attributedBody), \
              length(m.payload_data), length(m.message_summary_info), CASE WHEN m.cache_has_attachments THEN \
              (SELECT group_concat(a.guid || a.transfer_state || a.total_bytes) FROM message_attachment_join j \
              JOIN attachment a ON a.ROWID = j.attachment_id WHERE j.message_id = m.ROWID) END \
-             FROM message m ORDER BY m.ROWID DESC LIMIT ?1",
+             FROM message m WHERE EXISTS (SELECT 1 FROM chat_message_join j WHERE j.message_id = m.ROWID) \
+             ORDER BY m.ROWID DESC LIMIT ?1",
         )?;
         let mut rows = statement.query([limit])?;
         let mut digests = BTreeMap::new();
         while let Some(row) = rows.next()? {
             // Stored between runs, so it may not depend on the run: `DefaultHasher::new` has fixed keys.
             let mut hasher = DefaultHasher::new();
-            for column in 1..14 {
+            for column in 2..15 {
                 row.get::<_, Option<i64>>(column)?.hash(&mut hasher);
             }
-            row.get_ref(14)?.as_str_or_null()?.hash(&mut hasher);
-            digests.insert(row.get(0)?, hasher.finish());
+            row.get_ref(15)?.as_str_or_null()?.hash(&mut hasher);
+            digests.insert(row.get(0)?, Known { guid: row.get(1)?, digest: hasher.finish() as i64 });
         }
         Ok(digests)
     }
 
-    /// Every message by row, to find out which were deleted.
-    pub fn guids(&self) -> Result<HashMap<i64, String>> {
-        let mut statement = self.db.prepare_cached("SELECT ROWID, guid FROM message")?;
-        statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()
+    /// How many messages are in a chat. A deleted one keeps its row for a month and leaves its chat.
+    pub fn placed_count(&self) -> Result<u32> {
+        self.db.query_row("SELECT count(DISTINCT message_id) FROM chat_message_join", [], |row| row.get(0))
     }
 
-    /// The guids among `guids` that are still there.
-    pub fn existing(&self, guids: impl IntoIterator<Item = String>) -> Result<HashSet<String>> {
-        let mut statement = self.db.prepare_cached("SELECT guid FROM message WHERE guid IN rarray(?1)")?;
-        statement.query_map([list(guids)], |row| row.get(0))?.collect()
+    pub fn placed(&self) -> Result<HashSet<i64>> {
+        let mut statement = self.db.prepare_cached("SELECT message_id FROM chat_message_join")?;
+        statement.query_map([], |row| row.get(0))?.collect()
+    }
+
+    /// Every address Messages has seen.
+    pub fn addresses(&self) -> Result<HashSet<String>> {
+        let mut statement = self.db.prepare_cached("SELECT DISTINCT id FROM handle")?;
+        statement.query_map([], |row| row.get(0))?.collect()
     }
 
     /// The owner's messages in `chat` after `row`, oldest first.
