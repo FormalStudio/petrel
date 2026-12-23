@@ -1,0 +1,633 @@
+//! Reads the database of Messages. It is opened read-only and never written.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::Duration;
+
+use petrel_proto::{
+    Attachment, Chat, GroupEvent, Message, Millis, Page, PartRef, Position, Reaction, ReactionKind, Service,
+};
+use rusqlite::types::Value as Sql;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Params, Row, params, vtab};
+
+mod decode;
+#[cfg(test)]
+pub mod fixture;
+mod typedstream;
+
+/// 2001-01-01, which the dates in the database count from.
+const APPLE_EPOCH: Millis = 978_307_200_000;
+/// The most messages one page holds.
+pub const PAGE: u32 = 500;
+
+type Result<T> = rusqlite::Result<T>;
+
+pub fn from_apple(date: i64) -> Option<Millis> {
+    // Rows from before macOS 10.13 count in seconds.
+    let millis = if date.abs() < 100_000_000_000 { date * 1000 } else { date.div_euclid(1_000_000) };
+    (date != 0).then_some(millis + APPLE_EPOCH)
+}
+
+fn to_apple(date: Millis) -> i64 {
+    (date - APPLE_EPOCH).saturating_mul(1_000_000)
+}
+
+fn service(name: Option<&str>) -> Service {
+    match name {
+        Some("SMS") => Service::Sms,
+        Some("RCS") => Service::Rcs,
+        _ => Service::IMessage,
+    }
+}
+
+pub struct ChatDb {
+    db: Connection,
+    home: PathBuf,
+}
+
+/// The columns of a message that change after it arrived, as one number.
+pub type Digest = u64;
+
+#[derive(Clone, Debug, Default)]
+pub struct Search {
+    pub text: String,
+    pub chat: Option<String>,
+    pub from: Option<String>,
+    pub from_me: bool,
+    /// `image`, `video`, `audio`, `file` or `link`.
+    pub has: Option<String>,
+    pub since: Option<Millis>,
+    pub until: Option<Millis>,
+    pub limit: u32,
+}
+
+/// What one reaction row does.
+#[derive(Clone, Debug)]
+pub struct ReactionRow {
+    pub target: String,
+    pub reaction: Reaction,
+    pub added: bool,
+}
+
+const COLUMNS: &str = "m.ROWID, m.guid, m.text, m.attributedBody, m.message_summary_info, m.subject, m.service, m.date, \
+    m.date_delivered, m.date_read, m.date_edited, m.date_retracted, m.is_from_me, m.error, m.item_type, \
+    m.group_action_type, m.group_title, m.associated_message_guid, m.associated_message_type, m.balloon_bundle_id, \
+    m.payload_data, m.expressive_send_style_id, m.is_audio_message, m.thread_originator_guid, m.thread_originator_part, \
+    m.was_delivered_quietly, m.did_notify_recipient, m.cache_has_attachments, h.id AS sender, o.id AS other, \
+    c.guid AS chat, m.part_count";
+
+const FROM: &str = "message m JOIN chat_message_join j ON j.message_id = m.ROWID JOIN chat c ON c.ROWID = j.chat_id \
+    LEFT JOIN handle h ON h.ROWID = m.handle_id LEFT JOIN handle o ON o.ROWID = m.other_handle";
+
+/// Reactions are rows too, and are shown on the message they are for. A sticker (1000) that was
+/// put on a message stays a message of its own. Scheduled ones were not sent yet.
+const SHOWN: &str = "(m.associated_message_type IS NULL OR m.associated_message_type NOT BETWEEN 2000 AND 3999) \
+    AND m.schedule_type != 2";
+
+struct Raw {
+    message: Message,
+    files: bool,
+    text: Option<String>,
+    attributed: Option<Vec<u8>>,
+    summary: Option<Vec<u8>>,
+    balloon: Option<String>,
+    payload: Option<Vec<u8>>,
+    parts: u32,
+}
+
+impl ChatDb {
+    /// `home` is the owner's home directory, which attachment paths start from.
+    pub fn open(path: &Path, home: &Path) -> Result<Self> {
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        db.set_prepared_statement_cache_capacity(64);
+        db.pragma_update(None, "mmap_size", 256 << 20)?;
+        vtab::array::load_module(&db)?;
+        // Opening does not read. This finds out now whether macOS lets us.
+        db.query_row("SELECT count(*) FROM chat", [], |_| Ok(()))?;
+        Ok(Self { db, home: home.to_owned() })
+    }
+
+    /// Changes when another connection wrote to the database.
+    pub fn version(&self) -> Result<i64> {
+        self.db.pragma_query_value(None, "data_version", |row| row.get(0))
+    }
+
+    /// Runs `read` on one state of the database, whatever is written meanwhile.
+    pub fn snapshot<T>(&self, read: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        let transaction = self.db.unchecked_transaction()?;
+        let result = read(self)?;
+        transaction.finish()?;
+        Ok(result)
+    }
+
+    pub fn last_row(&self) -> Result<i64> {
+        self.db.query_row("SELECT ifnull(max(ROWID), 0) FROM message", [], |row| row.get(0))
+    }
+
+    /// The login of the account that iMessages are sent from.
+    pub fn account(&self) -> Result<Option<String>> {
+        let sql = "SELECT account_login FROM chat WHERE service_name = 'iMessage' AND account_login != '' \
+                   ORDER BY ROWID DESC LIMIT 1";
+        let login: Option<String> = self.db.query_row(sql, [], |row| row.get(0)).optional()?;
+        // The letter says what kind it is: `E:ana@example.com`.
+        Ok(login
+            .map(|login| login.split_once(':').map_or(login.clone(), |(_, id)| id.to_owned()))
+            .filter(|id| !id.is_empty()))
+    }
+
+    // Messages
+
+    fn raw(row: &Row) -> Result<Raw> {
+        let text = |name: &str| row.get::<_, Option<String>>(name).map(|text| text.filter(|text| !text.is_empty()));
+        let date = |name: &str| row.get::<_, Option<i64>>(name).map(|date| date.and_then(from_apple));
+        let flag = |name: &str| row.get::<_, Option<i64>>(name).map(|flag| flag.is_some_and(|flag| flag != 0));
+        let from_me = flag("is_from_me")?;
+        let associated: i64 = row.get::<_, Option<i64>>("associated_message_type")?.unwrap_or(0);
+        let target = text("associated_message_guid")?.map(|guid| part_ref(&guid));
+        let reply = text("thread_originator_guid")?.map(|message| {
+            let part = row.get::<_, Option<String>>("thread_originator_part").ok().flatten();
+            PartRef { message, part: part.and_then(|part| part.split(':').next()?.parse().ok()).unwrap_or(0) }
+        });
+        let message = Message {
+            guid: row.get("guid")?,
+            row: row.get("ROWID")?,
+            chat: row.get("chat")?,
+            from: if from_me { None } else { text("sender")? },
+            from_me,
+            service: service(text("service")?.as_deref()),
+            date: date("date")?.unwrap_or(0),
+            delivered_at: date("date_delivered")?,
+            read_at: date("date_read")?,
+            edited_at: date("date_edited")?,
+            unsent_at: date("date_retracted")?,
+            delivered_quietly: flag("was_delivered_quietly")?,
+            notified: flag("did_notify_recipient")?,
+            subject: text("subject")?,
+            reply_to: reply,
+            sticker_on: target.filter(|_| associated == 1000),
+            effect: text("expressive_send_style_id")?,
+            error: row.get::<_, Option<i64>>("error")?.filter(|error| *error != 0),
+            audio: flag("is_audio_message")?,
+            event: group_event(row)?,
+            ..Message::default()
+        };
+        Ok(Raw {
+            message,
+            files: flag("cache_has_attachments")?,
+            text: row.get("text")?,
+            attributed: row.get("attributedBody")?,
+            summary: row.get("message_summary_info")?,
+            balloon: text("balloon_bundle_id")?,
+            payload: row.get("payload_data")?,
+            parts: row.get::<_, Option<u32>>("part_count")?.unwrap_or(1).clamp(1, 500),
+        })
+    }
+
+    /// `rest` continues the `WHERE`. The shown rows only.
+    fn messages(&self, rest: &str, parameters: impl Params) -> Result<Vec<Message>> {
+        let sql = format!("SELECT {COLUMNS} FROM {FROM} WHERE {SHOWN} AND {rest}");
+        let mut statement = self.db.prepare_cached(&sql)?;
+        let raws: Vec<Raw> = statement.query_map(parameters, Self::raw)?.collect::<Result<_>>()?;
+        let mut files = self.attachments(raws.iter().filter(|raw| raw.files).map(|raw| raw.message.row))?;
+        let mut reactions = self.reactions(&raws)?;
+        Ok(raws
+            .into_iter()
+            .map(|raw| {
+                let mut message = raw.message;
+                let attachments = files.remove(&message.row).unwrap_or_default();
+                if let Some(bundle) = &raw.balloon {
+                    let guids: Vec<String> = attachments.iter().map(|file| file.guid.clone()).collect();
+                    (message.link, message.app) = decode::balloon(bundle, raw.payload.as_deref(), &guids);
+                }
+                // The files of a preview or an app card are its own, and not something that was sent.
+                let own = |file: &Attachment| raw.balloon.is_some() && file.name.ends_with(".pluginPayloadAttachment");
+                message.parts = decode::parts(decode::Body {
+                    text: raw.text.as_deref(),
+                    attributed: raw.attributed.as_deref(),
+                    summary: raw.summary.as_deref(),
+                    attachments: attachments.into_iter().filter(|file| !own(file)).collect(),
+                });
+                message.reactions = reactions.remove(&message.guid).unwrap_or_default();
+                message
+            })
+            .collect())
+    }
+
+    pub fn message(&self, guid: &str) -> Result<Option<Message>> {
+        Ok(self.messages("m.guid = ?1", [guid])?.pop())
+    }
+
+    pub fn messages_by_guid(&self, guids: &[String]) -> Result<Vec<Message>> {
+        self.messages("m.guid IN rarray(?1)", [list(guids.iter().cloned())])
+    }
+
+    /// In row order, without the ones that are not shown.
+    pub fn messages_by_row(&self, rows: impl IntoIterator<Item = i64>) -> Result<Vec<Message>> {
+        self.messages("m.ROWID IN rarray(?1) ORDER BY m.ROWID", [list(rows)])
+    }
+
+    fn attachments(&self, rows: impl IntoIterator<Item = i64>) -> Result<HashMap<i64, Vec<Attachment>>> {
+        let rows = list(rows);
+        let mut found: HashMap<i64, Vec<Attachment>> = HashMap::new();
+        if rows.is_empty() {
+            return Ok(found);
+        }
+        let mut statement = self.db.prepare_cached(
+            "SELECT j.message_id, a.guid, a.transfer_name, a.filename, a.mime_type, a.total_bytes, a.is_sticker, \
+             a.transfer_state FROM message_attachment_join j JOIN attachment a ON a.ROWID = j.attachment_id \
+             WHERE j.message_id IN rarray(?1) ORDER BY j.message_id, j.ROWID",
+        )?;
+        let mut rows = statement.query([rows])?;
+        while let Some(row) = rows.next()? {
+            let path: Option<String> = row.get(3)?;
+            let name = row
+                .get::<_, Option<String>>(2)?
+                .filter(|name| !name.is_empty())
+                .or_else(|| Some(Path::new(path.as_ref()?).file_name()?.to_string_lossy().into_owned()));
+            let moving = (1..=4).contains(&row.get::<_, Option<i64>>(7)?.unwrap_or(0));
+            let mime = row.get::<_, Option<String>>(4)?.filter(|mime| !mime.is_empty());
+            found.entry(row.get(0)?).or_default().push(Attachment {
+                guid: row.get(1)?,
+                name: name.unwrap_or_else(|| "file".to_owned()),
+                mime: mime.unwrap_or_else(|| "application/octet-stream".to_owned()),
+                bytes: row.get::<_, Option<i64>>(5)?.and_then(|bytes| bytes.try_into().ok()).unwrap_or(0),
+                width: None,
+                height: None,
+                sticker: row.get::<_, Option<bool>>(6)?.unwrap_or(false),
+                ready: !moving && path.is_some_and(|path| self.on_disk(&path).is_file()),
+            });
+        }
+        Ok(found)
+    }
+
+    fn on_disk(&self, path: &str) -> PathBuf {
+        path.strip_prefix("~/").map_or_else(|| PathBuf::from(path), |rest| self.home.join(rest))
+    }
+
+    /// Where the file of an attachment is, and its type.
+    pub fn attachment_file(&self, guid: &str) -> Result<Option<(PathBuf, Option<String>)>> {
+        let sql = "SELECT filename, mime_type FROM attachment WHERE guid = ?1";
+        let found: Option<(Option<String>, Option<String>)> =
+            self.db.query_row(sql, [guid], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
+        Ok(found.and_then(|(path, mime)| Some((self.on_disk(&path?), mime))))
+    }
+
+    // Reactions
+
+    fn reactions(&self, raws: &[Raw]) -> Result<HashMap<String, Vec<Reaction>>> {
+        let names = raws.iter().flat_map(|raw| {
+            let guid = &raw.message.guid;
+            (0..raw.parts).map(move |part| format!("p:{part}/{guid}")).chain([format!("bp:{guid}"), guid.clone()])
+        });
+        let mut found: HashMap<String, Vec<Reaction>> = HashMap::new();
+        for ReactionRow { target, reaction, added } in
+            self.reaction_rows("m.associated_message_guid IN rarray(?1) ORDER BY m.date, m.ROWID", [list(names)])?
+        {
+            let on = found.entry(target).or_default();
+            let same = |old: &Reaction| {
+                old.from == reaction.from && old.from_me == reaction.from_me && old.part == reaction.part
+            };
+            // A person has one reaction on a part, and any number of stickers.
+            on.retain(|old| {
+                let replaced = if added {
+                    old.kind != ReactionKind::Sticker && reaction.kind != ReactionKind::Sticker
+                } else {
+                    old.kind == reaction.kind && (old.kind != ReactionKind::Emoji || old.emoji == reaction.emoji)
+                };
+                !(same(old) && replaced)
+            });
+            if added {
+                on.push(reaction);
+            }
+        }
+        Ok(found)
+    }
+
+    fn reaction_rows(&self, rest: &str, parameters: impl Params) -> Result<Vec<ReactionRow>> {
+        let sql = format!(
+            "SELECT m.guid, m.associated_message_guid, m.associated_message_type, m.associated_message_emoji, \
+             m.is_from_me, m.date, h.id FROM message m LEFT JOIN handle h ON h.ROWID = m.handle_id \
+             WHERE m.associated_message_type BETWEEN 2000 AND 3999 AND {rest}"
+        );
+        let mut statement = self.db.prepare_cached(&sql)?;
+        let rows = statement.query_map(parameters, |row| {
+            let kind: i64 = row.get(2)?;
+            let target = part_ref(&row.get::<_, String>(1)?);
+            let from_me = row.get(4)?;
+            Ok(ReactionRow {
+                target: target.message,
+                added: kind < 3000,
+                reaction: Reaction {
+                    guid: row.get(0)?,
+                    kind: match kind % 1000 {
+                        0 => ReactionKind::Love,
+                        1 => ReactionKind::Like,
+                        2 => ReactionKind::Dislike,
+                        3 => ReactionKind::Laugh,
+                        4 => ReactionKind::Emphasize,
+                        5 => ReactionKind::Question,
+                        6 => ReactionKind::Emoji,
+                        _ => ReactionKind::Sticker,
+                    },
+                    emoji: row.get(3)?,
+                    part: target.part,
+                    from: if from_me { None } else { row.get(6)? },
+                    from_me,
+                    date: from_apple(row.get(5)?).unwrap_or(0),
+                },
+            })
+        })?;
+        rows.collect()
+    }
+
+    // Chats
+
+    pub fn chats(&self) -> Result<Vec<Chat>> {
+        self.load_chats(None)
+    }
+
+    pub fn chat(&self, guid: &str) -> Result<Option<Chat>> {
+        Ok(self.load_chats(Some(guid))?.pop())
+    }
+
+    fn load_chats(&self, only: Option<&str>) -> Result<Vec<Chat>> {
+        let mut unread = HashMap::new();
+        // A message that arrived on another device after the chat was read there is read as well.
+        let mut statement = self.db.prepare_cached(
+            "SELECT j.chat_id, count(*) FROM message m JOIN chat_message_join j ON j.message_id = m.ROWID \
+             JOIN chat c ON c.ROWID = j.chat_id WHERE m.is_read = 0 AND m.is_from_me = 0 AND m.item_type = 0 \
+             AND m.is_finished = 1 AND m.is_system_message = 0 AND m.date > c.last_read_message_timestamp \
+             AND (m.associated_message_type IS NULL OR m.associated_message_type NOT BETWEEN 2000 AND 3999) \
+             AND (?1 IS NULL OR c.guid = ?1) GROUP BY j.chat_id",
+        )?;
+        for row in statement.query_map([only], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, u32>(1)?)))? {
+            let (chat, count) = row?;
+            unread.insert(chat, count);
+        }
+        let mut members: HashMap<i64, Vec<String>> = HashMap::new();
+        let mut statement = self.db.prepare_cached(
+            "SELECT j.chat_id, h.id FROM chat_handle_join j JOIN handle h ON h.ROWID = j.handle_id \
+             JOIN chat c ON c.ROWID = j.chat_id WHERE ?1 IS NULL OR c.guid = ?1 ORDER BY j.chat_id, h.ROWID",
+        )?;
+        for row in statement.query_map([only], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))? {
+            let (chat, address) = row?;
+            let members = members.entry(chat).or_default();
+            // One person can be there once per service.
+            if !members.contains(&address) {
+                members.push(address);
+            }
+        }
+        let last = format!(
+            "SELECT m.ROWID FROM chat_message_join j JOIN message m ON m.ROWID = j.message_id \
+             WHERE j.chat_id = ?1 AND {SHOWN} ORDER BY j.message_date DESC, j.message_id DESC LIMIT 1"
+        );
+        let mut last = self.db.prepare_cached(&last)?;
+        let mut statement = self.db.prepare_cached(
+            "SELECT ROWID, guid, chat_identifier, group_id, service_name, style, display_name, is_archived, properties \
+             FROM chat WHERE ?1 IS NULL OR guid = ?1 ORDER BY ROWID",
+        )?;
+        let mut chats: Vec<(Option<i64>, Chat)> = Vec::new();
+        let mut rows = statement.query([only])?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let is_group = row.get::<_, Option<i64>>(5)? == Some(43);
+            let properties: Option<Vec<u8>> = row.get(8)?;
+            let newest = last.query_row([id], |row| row.get(0)).optional()?;
+            chats.push((
+                newest,
+                Chat {
+                    guid: row.get(1)?,
+                    identifier: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    group_id: row.get::<_, Option<String>>(3)?.filter(|_| is_group),
+                    service: service(row.get::<_, Option<String>>(4)?.as_deref()),
+                    is_group,
+                    name: row.get::<_, Option<String>>(6)?.filter(|name| !name.is_empty()),
+                    members: members.remove(&id).unwrap_or_default(),
+                    archived: row.get::<_, Option<bool>>(7)?.unwrap_or(false),
+                    pinned: false,
+                    muted: decode::muted(properties.as_deref()),
+                    unread: unread.remove(&id).unwrap_or(0),
+                    last_message: None,
+                },
+            ));
+        }
+        let mut newest: HashMap<i64, Message> =
+            self.messages_by_row(chats.iter().filter_map(|(row, _)| *row))?.into_iter().map(|m| (m.row, m)).collect();
+        Ok(chats
+            .into_iter()
+            .map(|(row, mut chat)| {
+                chat.last_message = row.and_then(|row| newest.remove(&row)).map(Box::new);
+                chat
+            })
+            .collect())
+    }
+
+    // Reading a conversation
+
+    /// The date of `at` as the database has it. A `Position` is in whole milliseconds, and the
+    /// database is finer than that.
+    fn exact(&self, at: Position, upwards: bool) -> Result<i64> {
+        let sql = "SELECT message_date FROM chat_message_join WHERE message_id = ?1";
+        let known: Option<i64> = self.db.query_row(sql, [at.row], |row| row.get(0)).optional()?;
+        Ok(known
+            .filter(|date| from_apple(*date) == Some(at.date))
+            .unwrap_or_else(|| if upwards { to_apple(at.date) } else { to_apple(at.date + 1) - 1 }))
+    }
+
+    pub fn before(&self, chat: &str, at: Option<Position>, limit: u32) -> Result<Page> {
+        let (date, row) = match at {
+            Some(at) => (self.exact(at, false)?, at.row),
+            None => (i64::MAX, i64::MAX),
+        };
+        let rest = "j.chat_id = (SELECT ROWID FROM chat WHERE guid = ?1) \
+                    AND (j.message_date, j.message_id) < (?2, ?3) \
+                    ORDER BY j.message_date DESC, j.message_id DESC LIMIT ?4";
+        let mut messages = self.messages(rest, params![chat, date, row, limit + 1])?;
+        let more = messages.len() > limit as usize;
+        messages.truncate(limit as usize);
+        Ok(Page { messages, more })
+    }
+
+    /// The oldest ones after `at`, newest first like every page.
+    pub fn after(&self, chat: &str, at: Position, limit: u32) -> Result<Page> {
+        let rest = "j.chat_id = (SELECT ROWID FROM chat WHERE guid = ?1) \
+                    AND (j.message_date, j.message_id) > (?2, ?3) \
+                    ORDER BY j.message_date, j.message_id LIMIT ?4";
+        let date = self.exact(at, true)?;
+        let mut messages = self.messages(rest, params![chat, date, at.row, limit + 1])?;
+        let more = messages.len() > limit as usize;
+        messages.truncate(limit as usize);
+        messages.reverse();
+        Ok(Page { messages, more })
+    }
+
+    /// Newest first. The text is compared without regard to case, in the rich copy where there is no plain one.
+    pub fn search(&self, search: &Search) -> Result<Vec<Message>> {
+        let has = match search.has.as_deref() {
+            Some(kind @ ("image" | "video" | "audio")) => format!("AND {ATTACHED} AND a.mime_type LIKE '{kind}/%')"),
+            Some("file") => format!(
+                "AND {ATTACHED} AND ifnull(a.mime_type, '') NOT LIKE 'image/%' AND ifnull(a.mime_type, '') NOT LIKE \
+                 'video/%' AND ifnull(a.transfer_name, '') NOT LIKE '%.pluginPayloadAttachment')"
+            ),
+            Some("link") => "AND m.balloon_bundle_id = 'com.apple.messages.URLBalloonProvider'".to_owned(),
+            _ => String::new(),
+        };
+        let sql = format!(
+            "SELECT m.ROWID, m.text, m.attributedBody FROM {FROM} WHERE {SHOWN} AND m.item_type = 0 \
+             AND (?1 IS NULL OR c.guid = ?1) AND (?2 IS NULL OR h.id = ?2 AND m.is_from_me = 0) \
+             AND (?3 = 0 OR m.is_from_me = 1) AND m.date > ?4 AND m.date <= ?5 {has} ORDER BY m.date DESC"
+        );
+        let wanted = search.text.to_lowercase();
+        let mut statement = self.db.prepare_cached(&sql)?;
+        let mut rows = statement.query(params![
+            search.chat,
+            search.from,
+            search.from_me,
+            search.since.map_or(i64::MIN, to_apple),
+            search.until.map_or(i64::MAX, to_apple),
+        ])?;
+        let mut found = Vec::new();
+        while let Some(row) = rows.next()? {
+            if found.len() >= search.limit as usize {
+                break;
+            }
+            let matches = wanted.is_empty()
+                || match row.get_ref(1)?.as_str_or_null()? {
+                    Some(text) => text.to_lowercase().contains(&wanted),
+                    None => row.get_ref(2)?.as_blob_or_null()?.is_some_and(|blob| {
+                        let runs = typedstream::attributed_string(blob).unwrap_or_default();
+                        runs.iter().map(|run| run.text.as_str()).collect::<String>().to_lowercase().contains(&wanted)
+                    }),
+                };
+            if matches {
+                found.push(row.get::<_, i64>(0)?);
+            }
+        }
+        let mut messages = self.messages_by_row(found.iter().copied())?;
+        messages.sort_by_key(|message| std::cmp::Reverse(message.position()));
+        Ok(messages)
+    }
+
+    // What the watcher asks
+
+    /// The rows after `row`, in the order they arrived.
+    pub fn arrivals(&self, row: i64) -> Result<Vec<Arrival>> {
+        let mut statement = self.db.prepare_cached(
+            "SELECT m.ROWID, m.date, m.associated_message_type, \
+             EXISTS (SELECT 1 FROM chat_message_join j WHERE j.message_id = m.ROWID), \
+             m.item_type != 0 OR m.balloon_bundle_id IS NOT NULL OR ifnull(m.text, '') != '' \
+             OR m.attributedBody IS NOT NULL, \
+             m.cache_has_attachments = 0 OR EXISTS (SELECT 1 FROM message_attachment_join a WHERE a.message_id = m.ROWID), \
+             m.schedule_type FROM message m WHERE m.ROWID > ?1 ORDER BY m.ROWID",
+        )?;
+        let rows = statement.query_map([row], |row| {
+            let kind: Option<i64> = row.get(2)?;
+            let reaction = kind.is_some_and(|kind| (2000..4000).contains(&kind));
+            let (placed, body, files): (bool, bool, bool) = (row.get(3)?, row.get(4)?, row.get(5)?);
+            Ok(Arrival {
+                row: row.get(0)?,
+                date: from_apple(row.get::<_, Option<i64>>(1)?.unwrap_or(0)).unwrap_or(0),
+                reaction,
+                complete: placed && (reaction || (body && files)),
+                scheduled: row.get::<_, Option<i64>>(6)? == Some(2),
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn reaction_at(&self, row: i64) -> Result<Option<ReactionRow>> {
+        Ok(self.reaction_rows("m.ROWID = ?1", [row])?.pop())
+    }
+
+    /// A digest of what can change in each of the newest `limit` rows.
+    pub fn digests(&self, limit: u32) -> Result<BTreeMap<i64, Digest>> {
+        let mut statement = self.db.prepare_cached(
+            "SELECT m.ROWID, m.date_delivered, m.date_read, m.date_edited, m.date_retracted, m.error, m.is_sent, \
+             m.was_delivered_quietly, m.did_notify_recipient, m.schedule_type, length(m.text), length(m.attributedBody), \
+             length(m.payload_data), length(m.message_summary_info), CASE WHEN m.cache_has_attachments THEN \
+             (SELECT group_concat(a.guid || a.transfer_state || a.total_bytes) FROM message_attachment_join j \
+             JOIN attachment a ON a.ROWID = j.attachment_id WHERE j.message_id = m.ROWID) END \
+             FROM message m ORDER BY m.ROWID DESC LIMIT ?1",
+        )?;
+        let mut rows = statement.query([limit])?;
+        let mut digests = BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            // Stored between runs, so it may not depend on the run: `DefaultHasher::new` has fixed keys.
+            let mut hasher = DefaultHasher::new();
+            for column in 1..14 {
+                row.get::<_, Option<i64>>(column)?.hash(&mut hasher);
+            }
+            row.get_ref(14)?.as_str_or_null()?.hash(&mut hasher);
+            digests.insert(row.get(0)?, hasher.finish());
+        }
+        Ok(digests)
+    }
+
+    /// Every message by row, to find out which were deleted.
+    pub fn guids(&self) -> Result<HashMap<i64, String>> {
+        let mut statement = self.db.prepare_cached("SELECT ROWID, guid FROM message")?;
+        statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()
+    }
+
+    /// The guids among `guids` that are still there.
+    pub fn existing(&self, guids: impl IntoIterator<Item = String>) -> Result<HashSet<String>> {
+        let mut statement = self.db.prepare_cached("SELECT guid FROM message WHERE guid IN rarray(?1)")?;
+        statement.query_map([list(guids)], |row| row.get(0))?.collect()
+    }
+
+    /// The owner's messages in `chat` after `row`, oldest first.
+    pub fn sent_after(&self, chat: Option<&str>, row: i64) -> Result<Vec<Message>> {
+        self.messages(
+            "m.ROWID > ?1 AND m.is_from_me = 1 AND m.item_type = 0 AND (?2 IS NULL OR c.guid = ?2) ORDER BY m.ROWID",
+            params![row, chat],
+        )
+    }
+}
+
+const ATTACHED: &str = "EXISTS (SELECT 1 FROM message_attachment_join mj JOIN attachment a ON a.ROWID = mj.attachment_id \
+    WHERE mj.message_id = m.ROWID";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Arrival {
+    pub row: i64,
+    pub date: Millis,
+    pub reaction: bool,
+    /// Its chat, body and attachments are there. Messages writes them one after the other.
+    pub complete: bool,
+    /// Waits in Messages for its time, and is not sent.
+    pub scheduled: bool,
+}
+
+fn list<T: Into<Sql>>(values: impl IntoIterator<Item = T>) -> Rc<Vec<Sql>> {
+    Rc::new(values.into_iter().map(Into::into).collect())
+}
+
+fn part_ref(guid: &str) -> PartRef {
+    match guid.strip_prefix("p:").and_then(|rest| rest.split_once('/')) {
+        Some((part, message)) => PartRef { message: message.to_owned(), part: part.parse().unwrap_or(0) },
+        None => PartRef { message: guid.strip_prefix("bp:").unwrap_or(guid).to_owned(), part: 0 },
+    }
+}
+
+fn group_event(row: &Row) -> Result<Option<GroupEvent>> {
+    let who = || row.get::<_, Option<String>>("other");
+    let action = row.get::<_, Option<i64>>("group_action_type")?.unwrap_or(0);
+    Ok(match (row.get::<_, Option<i64>>("item_type")?.unwrap_or(0), action) {
+        (0, _) => None,
+        (1, 0) => Some(GroupEvent::Added { who: who()? }),
+        (1, 1) => Some(GroupEvent::Removed { who: who()? }),
+        (2, _) => Some(GroupEvent::Renamed {
+            name: row.get::<_, Option<String>>("group_title")?.filter(|name| !name.is_empty()),
+        }),
+        (3, 0) => Some(GroupEvent::Left),
+        (3, 1) => Some(GroupEvent::PhotoChanged),
+        (3, 2) => Some(GroupEvent::PhotoRemoved),
+        _ => Some(GroupEvent::Other),
+    })
+}
+
+#[cfg(test)]
+mod tests;

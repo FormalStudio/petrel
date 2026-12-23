@@ -1,0 +1,37 @@
+[package]
+name = "petrel"
+description = "An iMessage server for the Mac, with System Integrity Protection on"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+axum = { version = "0.8.9", features = ["ws", "http2"] }
+axum-server = { version = "0.9.2", default-features = false, features = ["tls-rustls-no-provider"] }
+base64 = "0.23.1"
+clap = { version = "4.6.10", features = ["derive"] }
+futures-util = "0.3.34"
+hmac = "0.13.0"
+libc = "0.2.192"
+petrel-proto = { path = "../proto" }
+plist = "1.11.0"
+rand = "0.10.5"
+rcgen = { version = "0.14.12", default-features = false, features = ["ring", "pem"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "json"] }
+rusqlite = { version = "0.44.0", features = ["array", "bundled"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+subtle = "2.6.1"
+thiserror = "2.0.24"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net", "signal", "process", "io-util"] }
+tokio-util = "0.7.20"
+toml = "1.2.3"
+tower-http = { version = "0.7.1", features = ["fs", "compression-gzip", "trace"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+uuid = { version = "1.30.0", features = ["v4"] }
