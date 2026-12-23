@@ -428,6 +428,7 @@ impl ChatDb {
 
     // Chats
 
+    /// Without the deleted ones, which keep their row while their messages are in Recently Deleted.
     pub fn chats(&self) -> Result<Vec<Chat>> {
         self.load_chats(None, true)
     }
@@ -487,7 +488,9 @@ impl ChatDb {
         let mut last = self.db.prepare_cached(&last)?;
         let mut statement = self.db.prepare_cached(
             "SELECT ROWID, guid, chat_identifier, group_id, service_name, style, display_name, is_archived, properties \
-             FROM chat WHERE ?1 IS NULL OR guid = ?1 ORDER BY ROWID",
+             FROM chat c WHERE guid = ?1 OR ?1 IS NULL \
+             AND (EXISTS (SELECT 1 FROM chat_message_join j WHERE j.chat_id = c.ROWID) \
+             OR NOT EXISTS (SELECT 1 FROM chat_recoverable_message_join j WHERE j.chat_id = c.ROWID)) ORDER BY ROWID",
         )?;
         let pins = self.pins();
         let mut chats: Vec<(Option<i64>, Chat)> = Vec::new();

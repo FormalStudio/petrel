@@ -91,6 +91,20 @@ fn chats_have_members_names_unread_and_the_last_message() {
 }
 
 #[test]
+fn a_deleted_chat_is_not_listed_until_somebody_writes_in_it() {
+    let fixture = Fixture::new();
+    fixture.say(said("A", "one", Some(1), T));
+    let listed = || fixture.open().chats().unwrap().iter().any(|chat| chat.guid == DM);
+    let delete = "INSERT INTO chat_recoverable_message_join (chat_id, message_id, delete_date) \
+         SELECT chat_id, message_id, 1 FROM chat_message_join WHERE chat_id = 1; DELETE FROM chat_message_join WHERE chat_id = 1";
+    assert!(listed());
+    fixture.db.execute_batch(delete).unwrap();
+    assert!(!listed() && fixture.open().chat(DM).unwrap().is_some());
+    fixture.say(said("B", "two", Some(1), T + 1));
+    assert!(listed());
+}
+
+#[test]
 fn a_chat_filed_as_rcs_is_misfiled_while_the_other_person_writes_over_imessage() {
     let fixture = Fixture::new();
     fixture.say(said("A", "hi", Some(1), T));
