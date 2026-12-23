@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use petrel_proto::{AppCard, Attachment, LinkPreview, Part, Run};
+use plist::stream::{BinaryReader, Event};
 use plist::{Dictionary, Value};
 
 use super::typedstream::{self, Attribute};
@@ -11,6 +12,7 @@ const PART: &str = "__kIMMessagePartAttributeName";
 const FILE: &str = "__kIMFileTransferGUIDAttributeName";
 const WIDTH: &str = "__kIMInlineMediaWidthAttributeName";
 const HEIGHT: &str = "__kIMInlineMediaHeightAttributeName";
+const WEB: &[&str] = &["https", "http"];
 /// What stands in the text where an attachment is.
 const OBJECT: char = '\u{FFFC}';
 const LINK_BALLOON: &str = "com.apple.messages.URLBalloonProvider";
@@ -85,7 +87,7 @@ fn from_runs(source: &[typedstream::Run], left: &mut [Option<Attachment>], parts
             italic: on("__kIMTextItalicAttributeName"),
             underline: on("__kIMTextUnderlineAttributeName"),
             strike: on("__kIMTextStrikethroughAttributeName"),
-            link: text_of("__kIMLinkAttributeName"),
+            link: text_of("__kIMLinkAttributeName").and_then(|url| safe_link(url, &["https", "http", "mailto", "tel"])),
             mention: text_of("__kIMMentionConfirmedMention"),
             effect: number("__kIMTextEffectAttributeName").map(|effect| effect as i64),
         };
@@ -104,8 +106,28 @@ fn same_style(a: &Run, b: &Run) -> bool {
     bare(a) == bare(b)
 }
 
+/// Objects of a binary property list can be used any number of times, and are written out each time.
+/// Some of these come from other people, so what they may grow to is limited.
 fn dictionary(blob: Option<&[u8]>) -> Option<Dictionary> {
-    Value::from_reader(std::io::Cursor::new(blob?)).ok()?.into_dictionary()
+    let blob = blob?;
+    let mut budget = 16 * blob.len() + 65_536;
+    let events = BinaryReader::new(std::io::Cursor::new(blob)).map_while(|event| {
+        let size = match &event {
+            Ok(Event::String(text)) => text.len(),
+            Ok(Event::Data(data)) => data.len(),
+            _ => 0,
+        };
+        budget = budget.checked_sub(size + 8)?;
+        Some(event)
+    });
+    // Cut short, it does not end, and is refused.
+    Value::from_events(events).ok()?.into_dictionary()
+}
+
+/// A link other people chose, if it is of a kind that is safe to open.
+fn safe_link(url: String, schemes: &[&str]) -> Option<String> {
+    let scheme = url.split_once(':')?.0;
+    schemes.iter().any(|safe| safe.eq_ignore_ascii_case(scheme)).then_some(url)
 }
 
 fn unsent_parts(summary: Option<&[u8]>) -> Vec<u32> {
@@ -182,7 +204,7 @@ pub fn balloon(bundle: &str, payload: Option<&[u8]>, files: &[String]) -> (Optio
         card.name = text("an");
         card.text = text("ldtext").or_else(|| text("caption"));
         // A data URL holds the app's whole state, and is of no use to anybody else.
-        card.url = text("URL").filter(|url| url.starts_with("https://") || url.starts_with("http://"));
+        card.url = text("URL").and_then(|url| safe_link(url, WEB));
     }
     (None, Some(card))
 }
@@ -190,6 +212,7 @@ pub fn balloon(bundle: &str, payload: Option<&[u8]>, files: &[String]) -> (Optio
 fn preview(archive: &Archive, root: &Dictionary, files: &[String]) -> Option<LinkPreview> {
     let metadata = archive.get(root, "richLinkMetadata")?.as_dictionary()?;
     let url = archive.text_at(metadata, "originalURL").or_else(|| archive.text_at(metadata, "URL"))?;
+    let url = safe_link(url, WEB)?;
     let picture = |key| {
         let image = archive.get(metadata, key)?.as_dictionary()?;
         let index = archive.get(image, "richLinkImageAttachmentSubstituteIndex")?.as_unsigned_integer()?;
@@ -208,4 +231,39 @@ fn preview(archive: &Archive, root: &Dictionary, files: &[String]) -> Option<Lin
 pub fn muted(properties: Option<&[u8]>) -> bool {
     let flag = dictionary(properties).and_then(|mut properties| properties.remove("ignoreAlertsFlag"));
     flag.is_some_and(|flag| flag.as_boolean().unwrap_or_else(|| flag.as_unsigned_integer().is_some_and(|n| n != 0)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_links_that_are_safe_to_open_are_passed_on() {
+        let safe = |url: &str| safe_link(url.to_owned(), WEB).is_some();
+        assert!(safe("https://example.com") && safe("HTTP://example.com"));
+        assert!(
+            !safe("file:///etc/passwd") && !safe("javascript:alert(1)") && !safe("example.com") && !safe(" https:x")
+        );
+    }
+
+    #[test]
+    fn a_property_list_that_unfolds_without_end_is_refused() {
+        // Each array holds the next one twice, 40 deep.
+        let mut data = b"bplist00".to_vec();
+        let mut offsets = Vec::new();
+        for next in 1..=40u8 {
+            offsets.push(data.len() as u8);
+            data.extend([0xa2, next, next]);
+        }
+        offsets.push(data.len() as u8);
+        data.extend([0x51, b'x']);
+        let table = data.len() as u64;
+        data.extend(&offsets);
+        data.extend([0; 6]);
+        data.extend([1, 1]);
+        data.extend((offsets.len() as u64).to_be_bytes());
+        data.extend(0u64.to_be_bytes());
+        data.extend(table.to_be_bytes());
+        assert!(dictionary(Some(&data)).is_none());
+    }
 }

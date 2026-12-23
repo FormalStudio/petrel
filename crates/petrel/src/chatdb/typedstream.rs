@@ -12,6 +12,8 @@ const NIL: u8 = 0x85;
 const END: u8 = 0x86;
 const FIRST_REFERENCE: i64 = -110;
 const MAX_DEPTH: usize = 64;
+/// Real types are a few characters. A long one would be walked again for every value.
+const MAX_TYPE: usize = 256;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 #[error("not a readable typedstream: {0}")]
@@ -49,6 +51,8 @@ struct Reader<'a> {
     at: usize,
     strings: Vec<Rc<[u8]>>,
     objects: Vec<Slot>,
+    /// How many values may still be read. Types can describe any number of them that take no bytes.
+    budget: usize,
 }
 
 /// What an attribute of the text can hold.
@@ -89,7 +93,7 @@ impl Run {
 
 /// The text of an archived `NSAttributedString`, cut where its attributes change.
 pub fn attributed_string(data: &[u8]) -> Result<Vec<Run>> {
-    let mut reader = Reader { data, at: 0, strings: Vec::new(), objects: Vec::new() };
+    let mut reader = Reader { data, at: 0, strings: Vec::new(), objects: Vec::new(), budget: 4 * data.len() };
     reader.header()?;
     let root = reader.group(0)?;
     let Some(Value::Object(root)) = root.first() else { return Err(Unreadable("no object")) };
@@ -171,6 +175,9 @@ impl Reader<'_> {
 
     fn group(&mut self, depth: usize) -> Result<Vec<Value>> {
         let types = self.string()?;
+        if types.len() > MAX_TYPE {
+            return Err(Unreadable("a bad type"));
+        }
         let mut rest = &types[..];
         let mut values = Vec::new();
         while !rest.is_empty() {
@@ -184,6 +191,7 @@ impl Reader<'_> {
         if depth > MAX_DEPTH {
             return Err(Unreadable("too deep"));
         }
+        self.budget = self.budget.checked_sub(1).ok_or(Unreadable("too much in it"))?;
         let (kind, rest) = types.split_first().ok_or(Unreadable("no type"))?;
         values.push(match kind {
             b'@' => self.object(depth + 1)?,
@@ -225,11 +233,10 @@ impl Reader<'_> {
             values.push(Value::Bytes(self.take(count)?.into()));
             return Ok(rest);
         }
-        // Every element takes a byte at least.
-        if count > self.data.len() - self.at {
-            return Err(Unreadable("cut off"));
-        }
         let mut rest = element;
+        if count == 0 {
+            return Err(Unreadable("an empty array"));
+        }
         for _ in 0..count {
             rest = self.value(element, values, depth + 1)?;
         }
@@ -331,14 +338,20 @@ impl Reader<'_> {
         url.map_or(Attribute::Other, Attribute::Text)
     }
 
-    fn attributes(&self, value: &Value) -> Vec<(String, Attribute)> {
-        let Some(values) = self.instance(value, b"NSDictionary") else { return Vec::new() };
-        values
-            .get(1..)
-            .unwrap_or_default()
-            .chunks_exact(2)
-            .filter_map(|pair| Some((self.text(&pair[0])?, self.attribute(&pair[1]))))
-            .collect()
+    fn attributes(&self, value: &Value) -> Result<Vec<(String, Attribute)>> {
+        let Some(values) = self.instance(value, b"NSDictionary") else { return Ok(Vec::new()) };
+        let mut found = Vec::new();
+        let mut size = 0;
+        for pair in values.get(1..).unwrap_or_default().chunks_exact(2) {
+            let Some(name) = self.text(&pair[0]) else { continue };
+            let attribute = self.attribute(&pair[1]);
+            size += name.len() + attribute.text().map_or(0, str::len);
+            if size > 16 * self.data.len() {
+                return Err(Unreadable("too much in it"));
+            }
+            found.push((name, attribute));
+        }
+        Ok(found)
     }
 
     fn runs(&self, root: usize) -> Result<Vec<Run>> {
@@ -349,13 +362,18 @@ impl Reader<'_> {
         let mut rest = &text[..];
         let mut known: Vec<Rc<Vec<(String, Attribute)>>> = Vec::new();
         let mut runs = Vec::new();
+        // Runs share their attributes, and attributes share their strings. Written out, a few bytes
+        // could stand for gigabytes.
+        let mut budget = 16 * self.data.len() + 65_536;
         while let (Some(Value::Int(number)), Some(Value::Int(length))) = (values.next(), values.next()) {
             // The first run with new attributes brings them, and later ones name them by number.
             let index = usize::try_from(*number - 1).map_err(|_| Unreadable("a bad run"))?;
             if index == known.len() {
-                known.push(Rc::new(self.attributes(values.next().ok_or(Unreadable("a bad run"))?)));
+                known.push(Rc::new(self.attributes(values.next().ok_or(Unreadable("a bad run"))?)?));
             }
             let attributes = known.get(index).ok_or(Unreadable("a bad run"))?.clone();
+            let size: usize = attributes.iter().map(|(_, value)| 8 + value.text().map_or(0, str::len)).sum();
+            budget = budget.checked_sub(size).ok_or(Unreadable("too much in it"))?;
             let (run, after) = split_utf16(rest, usize::try_from(*length).map_err(|_| Unreadable("a bad run"))?);
             runs.push(Run { text: run.to_owned(), attributes });
             rest = after;
@@ -443,6 +461,22 @@ mod tests {
                     let _ = attributed_string(&bad);
                 }
             }
+        }
+    }
+
+    /// `body` is what follows the class of the string in a stream with one group of `types`.
+    fn stream(types: &[u8], body: &[u8]) -> Vec<u8> {
+        let mut data = b"\x04\x0bstreamtyped\x81\xe8\x03\x84".to_vec();
+        data.push(types.len() as u8);
+        data.extend(types);
+        data.extend(body);
+        data
+    }
+
+    #[test]
+    fn types_that_take_no_bytes_run_out() {
+        for types in [&b"[99999999{=}]"[..], b"[9999[9999[9999{=}]]]", b"[0i]"] {
+            assert!(attributed_string(&stream(types, &[1; 64])).is_err());
         }
     }
 }
