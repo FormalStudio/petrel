@@ -19,6 +19,9 @@ const SENDS_KEPT: Millis = 30 * 24 * 3_600_000;
 
 pub type Result<T> = rusqlite::Result<T>;
 
+/// The name of a frame that is no event: what clients know is not true any more.
+pub const OVER: &str = "over";
+
 /// An event as it goes out.
 #[derive(Clone, Debug)]
 pub struct Frame {
@@ -257,7 +260,9 @@ impl Journal {
             "DELETE FROM events; DELETE FROM rows; DELETE FROM chats; DELETE FROM meta WHERE key IN ('last_row', 'ahead');",
         )?;
         transaction.execute("UPDATE meta SET value = ?1 WHERE key = 'epoch'", [uuid::Uuid::new_v4().to_string()])?;
-        transaction.commit()
+        transaction.commit()?;
+        let _ = self.frames.send(Frame { seq: None, name: OVER, json: "".into() });
+        Ok(())
     }
 
     // Sends
@@ -284,15 +289,16 @@ impl Journal {
     /// Makes sure that nothing is sent under this id any more. A request that comes later finds it failed.
     pub fn close(&self, id: &str) -> Result<Send> {
         let state = not_sent("it was given up before it was sent");
+        let send = Send { id: id.to_owned(), chat: None, state: state.clone() };
+        // `null` is no order: whatever comes under this id gets this answer. It takes the id first, so a
+        // request that comes now is either known below or too late.
+        let sql = "INSERT OR IGNORE INTO sends (id, job, send, state, created) VALUES (?1, 'null', ?2, 'failed', ?3)";
+        self.lock().execute(sql, params![id, to_json(&send), now()])?;
         let queued = "SELECT id, job, handed_at, after_row FROM sends WHERE state = 'queued' AND id = ?1";
         let queued = self.lock().query_row(queued, [id], job).optional()?;
         if let Some(job) = queued {
-            self.set_state(&job, "queued", state.clone(), None)?;
+            self.set_state(&job, "queued", state, None)?;
         }
-        let send = Send { id: id.to_owned(), chat: None, state };
-        // `null` is no order: whatever comes under this id gets this answer.
-        let sql = "INSERT OR IGNORE INTO sends (id, job, send, state, created) VALUES (?1, 'null', ?2, 'failed', ?3)";
-        self.lock().execute(sql, params![id, to_json(&send), now()])?;
         Ok(self.send(id)?.unwrap_or(send))
     }
 
@@ -543,6 +549,24 @@ mod tests {
         let job = journal.next_queued().unwrap().unwrap();
         journal.hand_over(&job, 1).unwrap();
         assert_eq!(journal.close("3").unwrap().state, SendState::Handed, "too late");
+    }
+
+    #[test]
+    fn a_send_that_arrives_while_it_is_given_up_is_not_sent() {
+        let journal = Journal::open(Path::new(":memory:")).unwrap();
+        std::thread::scope(|scope| {
+            for n in 0..500 {
+                let id = n.to_string();
+                let accepted = scope.spawn({
+                    let (journal, id) = (&journal, id.clone());
+                    move || journal.accept(&id, &order("hi")).unwrap()
+                });
+                let closed = journal.close(&id).unwrap().state;
+                accepted.join().unwrap();
+                assert!(matches!(closed, SendState::Failed { reached: Reached::No, .. }), "{closed:?}");
+            }
+        });
+        assert!(journal.next_queued().unwrap().is_none());
     }
 
     #[test]

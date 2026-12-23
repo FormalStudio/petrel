@@ -268,6 +268,8 @@ using Messages there, and `ambiguous` that the target could not be told apart wi
 {"type": "hello", "epoch": "4f0c…", "seq": 48211, "resumed": true}
 ```
 
+The stream ends when the Messages database was replaced. The next one has another `epoch`.
+
 `resumed: false` means events were missed that the journal no longer has: call `/v1/sync`. Then come
 events, each `{"seq", "type", …}`:
 
@@ -282,6 +284,7 @@ events, each `{"seq", "type", …}`:
 | `scheduled` | The list of scheduled messages changed |
 | `send` | A send changed state |
 | `link` | The connection to Apple went down or came back. Not numbered |
+| `features` | A permission was given or taken away, or somebody else is on the display. The whole list, as in `/v1/info`. Not numbered |
 | `typing` | Not numbered: it means nothing later |
 
 A reaction is no message of its own. It arrives as `message_changed` on the message it is on, with
@@ -313,8 +316,8 @@ deleted after a day.
 Pictures and sounds from others are converted by Apple's `sips` and `afconvert` in a sandbox: no network, and
 nothing of the home directory or of Petrel's folder but a copy of that one file.
 
-A connection on which nobody shows the token ends after 30 seconds, and one address can have 128 of the 256
-there are at most.
+A connection on which nobody shows the token ends after 30 seconds. There can be 128 of those, and when
+another one comes, one of the address with the most is ended for it.
 
 | Permission | For | Without it |
 | --- | --- | --- |

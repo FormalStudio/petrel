@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use petrel_proto::{Chat, ErrorCode, Feature, Message, Part, ReactionKind, Run};
 
-use super::fake::{Conversation, FakeMac, MenuOf, Picker, Sheet, State, line};
+use super::fake::{Conversation, FakeMac, Line, MenuOf, Picker, Sheet, State, line};
 use super::messages::Messages;
 use super::system::{Key, System};
 use super::{Action, Driver, FEATURES, Refusal};
@@ -562,6 +562,33 @@ fn ends_typing_when_nobody_asks_for_it_again() {
     desk.rest(Duration::from_secs(15));
     assert!(!desk.typed());
     assert_eq!(desk.state().open, HOME);
+}
+
+#[test]
+fn ends_typing_in_a_chat_that_changed_meanwhile() {
+    let changes: [fn(&mut Vec<Line>); 3] = [
+        |lines| lines[1].text = "edited".into(),
+        |lines| drop(lines.pop()),
+        |lines| lines.push(line("A3", "mine", "10:01", true)),
+    ];
+    for change in changes {
+        for (moves, own_draft) in [(false, " "), (true, " "), (true, "")] {
+            let mut desk = desk();
+            assert_eq!(desk.perform(&typing(true)), Ok(()));
+            change(&mut desk.state().chats[1].lines);
+            desk.state().chats[1].draft = own_draft.into();
+            if moves {
+                desk.state().show(GROUP);
+            }
+            desk.rest(Duration::from_secs(120));
+            assert!(!desk.typed());
+            assert_eq!(desk.state().open, if moves { GROUP } else { HOME });
+            let links = |desk: &Desk| desk.state().log.iter().filter(|done| done.starts_with("link ")).count();
+            let opened = links(&desk);
+            desk.rest(Duration::from_secs(600));
+            assert_eq!(links(&desk), opened);
+        }
+    }
 }
 
 #[test]

@@ -136,7 +136,7 @@ async fn serve(paths: Paths) -> Result<()> {
     // It lasts until somebody at the Mac has answered.
     std::thread::spawn(move || asking.set_mute(script::obstacle(true)));
 
-    let (stopped, has_stopped) = tokio::sync::oneshot::channel();
+    let (stopped, mut has_stopped) = tokio::sync::oneshot::channel();
     let watching = app.clone();
     std::thread::Builder::new().name("watcher".into()).spawn(move || {
         let _ = stopped.send(runner::run(&watching));
@@ -158,6 +158,11 @@ async fn serve(paths: Paths) -> Result<()> {
     let sending = tokio::spawn(outbox::run(app.clone()));
     tokio::spawn(webhooks::run(app.clone()));
 
+    // Whoever came before that would find nobody's name.
+    tokio::select! {
+        _ = tokio::time::timeout(PATIENCE, app.ready.notified()) => {}
+        result = &mut has_stopped => return result.context("the watcher stopped")?.context("the watcher stopped"),
+    }
     let address = config.listen.unwrap_or(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port(&config))));
     tracing::info!(%address, version = env!("CARGO_PKG_VERSION"), "listening");
     let mut server = axum_server::bind_rustls(address, tls).first_request_timeout(PATIENCE).map(doors::Doors::new);

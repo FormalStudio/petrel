@@ -10,6 +10,7 @@ use serde::Deserialize;
 use tokio::time::{Instant, timeout};
 
 use crate::app::App;
+use crate::journal::OVER;
 
 const PING: Duration = Duration::from_secs(20);
 /// A client that says nothing for this long, not even to a ping, is gone.
@@ -58,6 +59,9 @@ async fn serve(app: &App, from: From, mut socket: WebSocket) -> Result<(), Ended
             // One that was too slow lost frames: it comes back with its last number.
             frame = live.recv() => {
                 let frame = frame?;
+                if frame.name == OVER {
+                    return Err("the database was replaced".into());
+                }
                 if frame.seq.is_none_or(|seq| seq > last) {
                     last = frame.seq.unwrap_or(last);
                     write(&mut socket, frame.json.to_string()).await?;

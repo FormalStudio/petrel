@@ -39,6 +39,7 @@ pub fn run(app: &Arc<App>) -> Result<()> {
             watcher.confirm(&app.journal)?;
         }
         app.set_settled(watcher.settled(Instant::now()));
+        app.tell_features();
         if look {
             looked = Some(now);
             let seen = app.address_book.stamp();
@@ -51,6 +52,7 @@ pub fn run(app: &Arc<App>) -> Result<()> {
                     Err(error) => tracing::warn!(%error, "the address book could not be read"),
                 }
             }
+            app.ready.notify_one();
         }
         if wake.wait(if watcher.is_waiting() { Duration::from_millis(200) } else { POLL }) {
             // The file is written a moment before the commit can be read.

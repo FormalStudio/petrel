@@ -405,7 +405,7 @@ pub struct Hello {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Event {
-    /// Absent for what means nothing later: `typing` and `link`.
+    /// Absent for what means nothing later: `typing`, `link` and `features`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<Seq>,
     #[serde(flatten)]
@@ -447,6 +447,10 @@ pub enum EventBody {
     Link {
         link: Link,
     },
+    /// What this Mac can do changed. All of it, as in `Info`.
+    Features {
+        features: Vec<FeatureState>,
+    },
     Typing {
         chat: String,
         typing: bool,
@@ -468,6 +472,7 @@ impl EventBody {
             Self::Scheduled => "scheduled",
             Self::Send { .. } => "send",
             Self::Link { .. } => "link",
+            Self::Features { .. } => "features",
             Self::Typing { .. } => "typing",
             Self::Unknown => "unknown",
         }

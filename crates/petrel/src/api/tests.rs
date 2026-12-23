@@ -180,6 +180,18 @@ async fn a_stream_resumes_where_it_was_cut_and_goes_on_live() {
         seen.push(next_message(&mut events).await.1);
     }
     assert_eq!(seen, ["AWAY1", "AWAY2", "BACK"]);
+    server.app.set_mute(Some("no permission".into()));
+    let told = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let EventBody::Features { features } = events.next().await.unwrap().body {
+                return features;
+            }
+        }
+    });
+    assert!(told.await.unwrap().iter().any(|state| state.feature == Feature::SendText && !state.available));
+    server.app.journal.start_over().unwrap();
+    let end = async { while events.next().await.is_some() {} };
+    tokio::time::timeout(Duration::from_secs(5), end).await.expect("the stream goes on");
     for query in ["", "?epoch=other&after=1", &format!("?epoch={}&after=99999", sync.epoch)] {
         assert!(!server.stream(query).await.0.resumed, "{query}");
     }

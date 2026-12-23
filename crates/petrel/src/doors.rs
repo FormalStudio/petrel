@@ -1,12 +1,12 @@
-//! Limits how many connections there are at once, and how long one without the token may stay.
-//! Whoever reaches the port could otherwise use up the files this process may open.
+//! Limits how many connections without the token there are, and how long one may stay. Whoever reaches
+//! the port could otherwise use up the files this process may open.
 
 use std::collections::HashMap;
 use std::io::{Error, Result};
 use std::net::{IpAddr, Ipv6Addr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -14,16 +14,14 @@ use axum::http::Request;
 use axum_server::accept::Accept;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::time::Sleep;
+use tokio_util::sync::CancellationToken;
 use tower_service::Service;
 
-/// More than the devices of one person need.
-const CONNECTIONS: usize = 256;
-/// From one address, so that nobody can take all of them. A proxy such as Tailscale's brings every
-/// device in under its own.
-const FROM_ONE: usize = 128;
+/// How many connections on which nobody has shown the token yet there can be.
+const STRANGERS: usize = 128;
 /// How long a connection may last on which nobody has shown the token.
 const STRANGER: Duration = Duration::from_secs(30);
+const NO_TOKEN: &str = "nobody showed the token";
 /// What the connections, databases, scripts and converters need together.
 const FILES: libc::rlim_t = 2048;
 
@@ -39,69 +37,88 @@ pub fn allow_files() {
     }
 }
 
+/// The connections without the token, the oldest first.
 #[derive(Default)]
-struct Places(Mutex<HashMap<IpAddr, usize>>);
+struct Strangers(Mutex<Vec<Stranger>>);
 
-struct Place {
-    places: Arc<Places>,
+struct Stranger {
     address: IpAddr,
+    out: CancellationToken,
 }
 
-impl Places {
-    fn take(self: &Arc<Self>, address: IpAddr) -> Option<Place> {
+impl Strangers {
+    /// When there are too many, one of the address with the most makes room: whoever comes with many
+    /// keeps out nobody else.
+    fn let_in(&self, address: IpAddr) -> CancellationToken {
         let address = match address.to_canonical() {
-            // Whoever has one of these has the whole /64.
-            IpAddr::V6(v6) => (v6 & Ipv6Addr::from(!0_u128 << 64)).into(),
-            v4 => v4,
+            // Whoever has one of these has the whole /64, but a local one says nothing of the others.
+            IpAddr::V6(v6) if !v6.is_unicast_link_local() => (v6 & Ipv6Addr::from(!0_u128 << 64)).into(),
+            address => address,
         };
-        let mut taken = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if taken.values().sum::<usize>() >= CONNECTIONS {
-            return None;
-        }
-        let here = taken.entry(address).or_default();
-        if *here >= FROM_ONE {
-            return None;
-        }
-        *here += 1;
-        Some(Place { places: self.clone(), address })
-    }
-}
-
-impl Drop for Place {
-    fn drop(&mut self) {
-        let mut taken = self.places.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(here) = taken.get_mut(&self.address) {
-            *here -= 1;
-            if *here == 0 {
-                taken.remove(&self.address);
+        let mut strangers = self.lock();
+        if strangers.len() >= STRANGERS {
+            let mut counts = HashMap::<IpAddr, usize>::new();
+            for stranger in &*strangers {
+                *counts.entry(stranger.address).or_default() += 1;
+            }
+            let most = counts.values().max().copied();
+            if let Some(at) = strangers.iter().position(|stranger| counts.get(&stranger.address).copied() == most) {
+                strangers.remove(at).out.cancel();
             }
         }
+        let out = CancellationToken::new();
+        strangers.push(Stranger { address, out: out.clone() });
+        out
+    }
+
+    fn forget(&self, out: &CancellationToken) {
+        self.lock().retain(|stranger| stranger.out != *out);
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Vec<Stranger>> {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
-/// Whether the token was shown on a connection. Every request on it carries this.
-#[derive(Clone, Default)]
-pub struct Known(Arc<AtomicBool>);
+/// Who is on a connection. Every request on it carries this.
+#[derive(Clone)]
+pub struct Visitor(Arc<Visit>);
 
-impl Known {
-    pub fn set(&self) {
-        self.0.store(true, Ordering::Relaxed);
+struct Visit {
+    strangers: Arc<Strangers>,
+    out: CancellationToken,
+    is_known: AtomicBool,
+}
+
+impl Visitor {
+    fn new(strangers: Arc<Strangers>, address: IpAddr) -> Self {
+        let out = strangers.let_in(address);
+        Self(Arc::new(Visit { strangers, out, is_known: AtomicBool::new(false) }))
     }
 
-    fn get(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+    /// The token was shown.
+    pub fn is_known(&self) {
+        if !self.0.is_known.swap(true, Ordering::Relaxed) {
+            self.0.strangers.forget(&self.0.out);
+        }
+    }
+}
+
+impl Drop for Visit {
+    fn drop(&mut self) {
+        self.strangers.forget(&self.out);
     }
 }
 
 #[derive(Clone)]
 pub struct Doors<A> {
     inner: A,
-    places: Arc<Places>,
+    strangers: Arc<Strangers>,
 }
 
 impl<A> Doors<A> {
     pub fn new(inner: A) -> Self {
-        Self { inner, places: Arc::default() }
+        Self { inner, strangers: Arc::default() }
     }
 }
 
@@ -114,19 +131,15 @@ where
     type Future = Pin<Box<dyn Future<Output = Result<(Self::Stream, Self::Service)>> + Send>>;
 
     fn accept(&self, stream: TcpStream, service: S) -> Self::Future {
-        let place = match stream.peer_addr() {
-            Ok(address) => self.places.take(address.ip()),
+        let visitor = match stream.peer_addr() {
+            Ok(address) => Visitor::new(self.strangers.clone(), address.ip()),
             Err(error) => return Box::pin(async { Err(error) }),
-        };
-        let Some(place) = place else {
-            return Box::pin(async { Err(Error::other("there are too many connections")) });
         };
         let accepted = self.inner.accept(stream, service);
         Box::pin(async move {
-            let (stream, service) = accepted.await?;
-            let known = Known::default();
-            let end = Some(Box::pin(tokio::time::sleep(STRANGER)));
-            Ok((Guarded { stream, known: known.clone(), end, _place: place }, Introduced { service, known }))
+            let accepted = visitor.0.out.run_until_cancelled(accepted).await;
+            let (stream, service) = accepted.ok_or_else(|| Error::other(NO_TOKEN))??;
+            Ok((Guarded::new(stream, visitor.clone()), Introduced { service, visitor }))
         })
     }
 }
@@ -134,7 +147,7 @@ where
 #[derive(Clone)]
 pub struct Introduced<S> {
     service: S,
-    known: Known,
+    visitor: Visitor,
 }
 
 impl<S, B> Service<Request<B>> for Introduced<S>
@@ -150,31 +163,38 @@ where
     }
 
     fn call(&mut self, mut request: Request<B>) -> S::Future {
-        request.extensions_mut().insert(self.known.clone());
+        request.extensions_mut().insert(self.visitor.clone());
         self.service.call(request)
     }
 }
 
-/// A connection that gives its place back when it is over.
+/// A connection that ends when nobody shows the token on it.
 pub struct Guarded<T> {
     stream: T,
-    known: Known,
-    end: Option<Pin<Box<Sleep>>>,
-    _place: Place,
+    visitor: Visitor,
+    /// None once it was reached.
+    end: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
 }
 
 impl<T> Guarded<T> {
+    fn new(stream: T, visitor: Visitor) -> Self {
+        let out = visitor.0.out.clone();
+        let end = async move {
+            let _ = tokio::time::timeout(STRANGER, out.cancelled()).await;
+        };
+        Self { stream, visitor, end: Some(Box::pin(end)) }
+    }
+
     /// Every direction has to ask: a client that never reads its answers leaves the server waiting to write.
     fn may_stay(&mut self, cx: &mut Context<'_>) -> Result<()> {
-        if self.known.get() {
-            self.end = None;
+        if self.visitor.0.is_known.load(Ordering::Relaxed) {
+            return Ok(());
         }
-        if let Some(end) = &mut self.end
-            && (end.is_elapsed() || end.as_mut().poll(cx).is_ready())
-        {
-            return Err(Error::other("nobody showed the token"));
+        if self.end.as_mut().is_some_and(|end| end.as_mut().poll(cx).is_pending()) {
+            return Ok(());
         }
-        Ok(())
+        self.end = None;
+        Err(Error::other(NO_TOKEN))
     }
 }
 
@@ -224,16 +244,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn one_address_cannot_take_all_places_and_gives_its_own_back() {
-        let places = Arc::<Places>::default();
-        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
-        let mut taken: Vec<_> = (0..FROM_ONE).map(|n| places.take(ip(&format!("2001:db8::{n:x}"))).unwrap()).collect();
-        assert!(places.take(ip("2001:db8::ffff")).is_none(), "the same /64");
-        taken.extend((0..FROM_ONE).map(|_| places.take(ip("::ffff:192.0.2.1")).unwrap()));
-        assert!(places.take(ip("192.0.2.1")).is_none());
-        assert!(places.take(ip("192.0.2.2")).is_none(), "all are taken");
-        taken.clear();
-        assert!(places.0.lock().unwrap().is_empty());
+    fn whoever_comes_with_many_keeps_out_nobody_else() {
+        let strangers = Arc::<Strangers>::default();
+        let come = |address: &str| Visitor::new(strangers.clone(), address.parse().unwrap());
+        let is_out = |visitor: &Visitor| visitor.0.out.is_cancelled();
+        let owner = come("192.0.2.1");
+        let mut many: Vec<_> = (0..STRANGERS).map(|n| come(&format!("2001:db8::{n:x}"))).collect();
+        many.extend((0..STRANGERS).map(|_| come("::ffff:192.0.2.2")));
+        many.extend((0..STRANGERS).map(|_| come("fe80::2")));
+        assert!(!is_out(&owner) && many.iter().filter(|visitor| !is_out(visitor)).count() == STRANGERS - 1);
+        owner.is_known();
+        many.extend((0..STRANGERS).map(|_| come("192.0.2.1")));
+        assert!(!is_out(&owner), "who showed the token is no stranger");
+        many.clear();
+        assert!(strangers.lock().is_empty());
     }
 
     /// The connection has to end by itself for a stranger, and to stay for who showed the token.
@@ -243,7 +267,7 @@ mod tests {
         let (stream, _) = listener.accept().await.unwrap();
         let (mut stream, service) = Doors::new(DefaultAcceptor::new()).accept(stream, ()).await.unwrap();
         if known {
-            service.known.set();
+            service.visitor.is_known();
         }
         tokio::time::pause();
         tokio::time::timeout(STRANGER * 2, stream.read_u8()).await.is_err()
@@ -257,10 +281,9 @@ mod tests {
     #[tokio::test]
     async fn a_stranger_who_reads_no_answers_is_shown_out_too() {
         let (near, _far) = tokio::io::duplex(16);
-        let place = Arc::<Places>::default().take([127, 0, 0, 1].into()).unwrap();
+        let visitor = Visitor::new(Arc::default(), [127, 0, 0, 1].into());
         tokio::time::pause();
-        let end = Some(Box::pin(tokio::time::sleep(STRANGER)));
-        let mut stream = Guarded { stream: near, known: Known::default(), end, _place: place };
+        let mut stream = Guarded::new(near, visitor);
         let written = tokio::time::timeout(STRANGER * 2, stream.write_all(&[0; 64])).await;
         assert!(written.unwrap().is_err());
         assert!(stream.flush().await.is_err(), "it stays over");

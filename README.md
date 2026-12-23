@@ -27,20 +27,29 @@ The whole protocol is in [docs/spec.md](docs/spec.md), with what works today and
 
 ## Install
 
-Petrel needs macOS 27 and [Rust](https://rustup.rs).
+Petrel needs macOS 27 on an Apple silicon Mac that is signed in to Messages.
 
 ```sh
-cargo install --git https://github.com/FormalStudio/petrel petrel
-sudo ~/.cargo/bin/petrel link setup
-petrel serve
+curl -fL https://github.com/FormalStudio/petrel/releases/latest/download/Petrel-arm64.zip -o /tmp/Petrel.zip
+ditto -xk /tmp/Petrel.zip /Applications
+sudo /Applications/Petrel.app/Contents/MacOS/petrel link setup
 ```
 
-macOS asks for the permissions Petrel needs: Full Disk Access to read messages, and Automation to send
-them. [`packaging/studio.formal.petrel.plist`](packaging/studio.formal.petrel.plist)
-in `~/Library/LaunchAgents` starts Petrel when you log in, and again whenever it stops. Then connect a client:
+Then let it start when you log in, and again whenever it stops:
 
 ```sh
-petrel pair
+cd ~/Library/LaunchAgents
+curl -fLO https://raw.githubusercontent.com/FormalStudio/petrel/main/packaging/studio.formal.petrel.plist
+launchctl bootstrap gui/$(id -u) studio.formal.petrel.plist
+```
+
+In System Settings, Privacy & Security, give Petrel Full Disk Access, to read your messages. macOS asks
+by itself whether it may control Messages, to send them. With Accessibility it can also react, edit and reply.
+
+Now connect a client:
+
+```sh
+/Applications/Petrel.app/Contents/MacOS/petrel pair
 ```
 
 It prints a link that holds the address, the certificate's fingerprint and the token. Treat it like a

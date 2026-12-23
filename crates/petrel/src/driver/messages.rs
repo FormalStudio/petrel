@@ -537,10 +537,9 @@ impl<S: System> Messages<S> {
             let at = self.arrive()?;
             (at.clone(), at)
         };
-        let ended = self.go_to_view(&typing.chat, &at).and_then(|()| {
+        let ended = self.go_to_typing(&typing.chat, &at).and_then(|()| {
             let screen = self.screen()?;
             self.nobody(guid, &screen)?;
-            self.certain(&typing.chat, &screen)?;
             let field = screen.field().ok_or(Trouble::Unreadable)?;
             // Whoever wrote something else ended it.
             if field.value()? == TYPING {
@@ -1298,6 +1297,32 @@ impl<S: System> Messages<S> {
             Ok(None)
         })
         .map_err(ambiguous)
+    }
+
+    /// Goes to the chat that shows typing. What it showed last can be another message by now, so the proof
+    /// is the space: no other field has only that. A field without it is this chat's when the window
+    /// had the time to follow.
+    fn go_to_typing(&self, chat: &Chat, back: &Option<String>) -> Done {
+        let moves = !is_same(back, chat);
+        let lags = self.lags_since.get().is_some_and(|since| self.mac.now() < since + LAG);
+        if !moves && !lags {
+            return Ok(());
+        }
+        let is_doubtful = self.certain(chat, &self.screen()?).is_ok();
+        if moves {
+            self.mac.open(&chat_link(&chat.guid));
+        }
+        self.wait(NO_CHAT, |screen| Ok((self.is_open(&chat.guid)? && screen.field().is_some()).then_some(())))?;
+        let start = self.mac.now();
+        let shown = self.wait(NOT_THIS_CHAT, |screen| {
+            if !self.is_open(&chat.guid)? {
+                return refuse(ErrorCode::Busy, NO_CHAT);
+            }
+            let Some(field) = screen.field() else { return Ok(None) };
+            let is_there = field.value()? == TYPING || !is_doubtful && self.certain(chat, screen).is_ok();
+            Ok((is_there || self.mac.now() >= start + LAG).then_some(()))
+        });
+        shown.map_err(ambiguous)
     }
 
     /// The row that is selected before Messages goes to a chat, when it is another's.

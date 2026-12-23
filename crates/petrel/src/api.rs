@@ -25,7 +25,7 @@ use tower_http::services::ServeFile;
 
 use crate::app::{App, Result, until};
 use crate::chatdb::{ChatDb, PAGE, Search};
-use crate::doors::Known;
+use crate::doors::Visitor;
 use crate::driver::{Action, Refusal};
 use crate::journal::{Accepted, Order, now};
 use crate::media::{self, Form};
@@ -138,8 +138,8 @@ async fn authorize(State(app): Shared, request: Request, next: Next) -> Response
     if !bool::from(given.as_bytes().ct_eq(app.token.as_bytes())) {
         return Refusal::new(ErrorCode::Unauthorized, "the token is missing or wrong").into_response();
     }
-    if let Some(known) = request.extensions().get::<Known>() {
-        known.set();
+    if let Some(visitor) = request.extensions().get::<Visitor>() {
+        visitor.is_known();
     }
     let mut response = next.run(request).await;
     // Attachments come from other people, and must never run as a page of this server.

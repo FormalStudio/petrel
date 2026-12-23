@@ -31,6 +31,9 @@ pub struct App {
     link: RwLock<Link>,
     /// The last row that has no unfinished one before it (`Watcher::settled`).
     settled: AtomicI64,
+    /// The first look at the messages and contacts is done.
+    pub ready: Notify,
+    told: Mutex<Vec<FeatureState>>,
     /// Why nothing can be sent.
     mute: RwLock<Option<String>>,
     book: RwLock<Arc<Book>>,
@@ -74,6 +77,8 @@ impl App {
             readers: Mutex::default(),
             link: RwLock::default(),
             settled: AtomicI64::new(i64::MAX),
+            ready: Notify::new(),
+            told: Mutex::default(),
             mute: RwLock::default(),
             book: RwLock::default(),
         })
@@ -140,8 +145,12 @@ impl App {
 
     pub fn set_book(&self, book: Book) -> rusqlite::Result<()> {
         let old = std::mem::replace(&mut *get!(self.book.write()), Arc::new(book));
-        // The first one is read at every start, and is no news.
-        if old.tag != 0 { self.journal.publish(EventBody::Contacts) } else { Ok(()) }
+        if old.tag != 0 {
+            return self.journal.publish(EventBody::Contacts);
+        }
+        // The first one is read at every start and is news only to who came before it.
+        self.journal.announce(EventBody::Contacts);
+        Ok(())
     }
 
     pub fn photo(&self, contact: &Contact) -> rusqlite::Result<Option<Vec<u8>>> {
@@ -169,6 +178,15 @@ impl App {
         let on = |feature| FeatureState { feature, available: mute.is_none(), reason: mute.clone() };
         let script = [Feature::SendText, Feature::SendFile, Feature::NewChat, Feature::Schedule].map(on);
         script.into_iter().chain(self.hands.features()).collect()
+    }
+
+    pub fn tell_features(&self) {
+        let features = self.features();
+        let mut told = get!(self.told.lock());
+        if *told != features {
+            told.clone_from(&features);
+            self.journal.announce(EventBody::Features { features });
+        }
     }
 
     /// Refuses what this Mac cannot do now, with the reason.
