@@ -185,7 +185,7 @@ three ways above. "With keys" is what refuses while somebody uses the Mac.
 | Mark unread | driver | done |
 | Typing indicator, sent | driver | done |
 | New group, group name | driver, with keys | done |
-| New members | driver, with keys | built, tried live up to the last button |
+| New members | driver, with keys | done |
 | Remove a member, leave a group | driver | built, not tried live |
 | Delete a chat | driver | done |
 | Notify Anyway | driver | built, not tried live |
