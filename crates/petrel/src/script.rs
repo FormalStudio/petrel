@@ -83,6 +83,10 @@ fn permission(ask: bool) -> i32 {
 const LIMIT: Duration = Duration::from_secs(30);
 
 pub async fn send(target: Target<'_>, content: Content<'_>) -> Result<(), ScriptError> {
+    // Tests can run on a Mac where somebody is signed in.
+    if cfg!(test) {
+        return Err(ScriptError::Refused("a test sends nothing".to_owned()));
+    }
     // Without the permission Messages never gets the event, and the script waits for nothing.
     if let Ok(Some(reason)) = tokio::task::spawn_blocking(|| obstacle(false)).await {
         return Err(ScriptError::Refused(reason));

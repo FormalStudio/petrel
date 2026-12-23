@@ -11,6 +11,7 @@ use reqwest::Url;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use sha2::Sha256;
 use tokio::sync::broadcast::error::RecvError;
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::app::App;
@@ -19,12 +20,6 @@ use crate::journal::{Frame, Hook};
 const FIRST_PAUSE: Duration = Duration::from_secs(2);
 const LONGEST_PAUSE: Duration = Duration::from_secs(3600);
 const GIVE_UP: Duration = Duration::from_secs(24 * 3600);
-
-struct Trouble {
-    since: Instant,
-    pause: Duration,
-    next: Instant,
-}
 
 /// Reaches the internet, and in the local network and on this Mac only what `webhook_hosts` names. Whoever
 /// has the token could otherwise post to the services of everybody who uses this Mac.
@@ -112,7 +107,8 @@ fn own_networks() -> std::io::Result<Vec<Network>> {
         // SAFETY: both are null or socket addresses of the family they name.
         if let Some(address) = unsafe { ip(entry.ifa_addr, None) } {
             let mask = unsafe { ip(entry.ifa_netmask, Some(address)) };
-            networks.push((address, mask.unwrap_or(address)));
+            let whole = if address.is_ipv4() { Ipv4Addr::BROADCAST.into() } else { Ipv6Addr::from(u128::MAX).into() };
+            networks.push((address, mask.unwrap_or(whole)));
         }
         next = entry.ifa_next;
     }
@@ -166,7 +162,9 @@ fn shares_network(address: IpAddr, (own, mask): Network) -> bool {
         (IpAddr::V4(address), IpAddr::V4(own), IpAddr::V4(mask)) => {
             address == own || (!mask.is_unspecified() && address & mask == own & mask)
         }
+        // Neighbours are in the same /64 also when the address was given out alone.
         (IpAddr::V6(address), IpAddr::V6(own), IpAddr::V6(mask)) => {
+            let mask = mask & Ipv6Addr::from(!0_u128 << 64);
             address == own || (!mask.is_unspecified() && address & mask == own & mask)
         }
         _ => false,
@@ -207,37 +205,54 @@ fn is_public(address: IpAddr, own: &[Network]) -> bool {
     }
 }
 
+/// Every webhook has a task of its own, so that a slow one holds up no other.
 pub async fn run(app: Arc<App>) {
     let mut frames = app.journal.subscribe();
-    let mut troubles: HashMap<String, Trouble> = HashMap::new();
+    let mut tasks: HashMap<String, JoinHandle<()>> = HashMap::new();
     loop {
         match app.journal.webhooks() {
             Ok(hooks) => {
-                troubles.retain(|id, _| hooks.iter().any(|hook| hook.webhook.id == *id));
-                let now = Instant::now();
-                let due = hooks.iter().filter(|hook| troubles.get(&hook.webhook.id).is_none_or(|t| t.next <= now));
-                let results = futures_util::future::join_all(due.map(|hook| async {
-                    let give_up = troubles.get(&hook.webhook.id).is_some_and(|t| t.since.elapsed() > GIVE_UP);
-                    (hook.webhook.id.clone(), deliver(&app, hook, give_up).await)
-                }));
-                for (id, delivered) in results.await {
-                    if delivered {
-                        troubles.remove(&id);
-                        continue;
+                tasks.retain(|id, task| {
+                    let stays = !task.is_finished() && hooks.iter().any(|hook| hook.webhook.id == *id);
+                    if !stays {
+                        task.abort();
                     }
-                    let now = Instant::now();
-                    let trouble = troubles.entry(id).or_insert(Trouble { since: now, pause: FIRST_PAUSE, next: now });
-                    trouble.next = now + trouble.pause;
-                    trouble.pause = (trouble.pause * 2).min(LONGEST_PAUSE);
+                    stays
+                });
+                for Hook { webhook, .. } in hooks {
+                    let work = || tokio::spawn(keep_up(app.clone(), webhook.id.clone()));
+                    tasks.entry(webhook.id.clone()).or_insert_with(work);
                 }
             }
             Err(error) => tracing::error!(%error, "the webhooks could not be read"),
         }
-        let wait = troubles.values().map(|trouble| trouble.next).min().map_or(Duration::from_secs(3600), |next| {
-            next.saturating_duration_since(Instant::now()).max(Duration::from_millis(100))
-        });
-        if let Ok(Err(RecvError::Closed)) = tokio::time::timeout(wait, frames.recv()).await {
+        if let Ok(Err(RecvError::Closed)) = tokio::time::timeout(LONGEST_PAUSE, frames.recv()).await {
             return;
+        }
+    }
+}
+
+/// Lasts as long as the webhook.
+async fn keep_up(app: Arc<App>, id: String) {
+    let mut frames = app.journal.subscribe();
+    let mut trouble: Option<(Instant, Duration)> = None;
+    loop {
+        let hook = match app.journal.webhooks() {
+            Ok(hooks) => hooks.into_iter().find(|hook| hook.webhook.id == id),
+            Err(_) => None,
+        };
+        let Some(hook) = hook else { return };
+        let give_up = trouble.is_some_and(|(since, _)| since.elapsed() > GIVE_UP);
+        if deliver(&app, &hook, give_up).await {
+            trouble = None;
+            // One that was missed changes nothing: the journal has them all.
+            if let Err(RecvError::Closed) = frames.recv().await {
+                return;
+            }
+        } else {
+            let (since, pause) = trouble.unwrap_or((Instant::now(), FIRST_PAUSE));
+            tokio::time::sleep(pause).await;
+            trouble = Some((since, (pause * 2).min(LONGEST_PAUSE)));
         }
     }
 }
@@ -313,10 +328,18 @@ mod tests {
         let own = [
             (ip("2001:db8:1:2::10"), ip("ffff:ffff:ffff:ffff::")),
             (ip("203.0.113.9"), ip("255.255.255.0")),
+            (ip("2001:db8:9:9::5"), ip("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")),
             // A tunnel that carries everything.
             (ip("198.51.100.7"), ip("0.0.0.0")),
         ];
-        for near in ["2001:db8:1:2::10", "2001:db8:1:2::99", "203.0.113.200", "::ffff:203.0.113.9", "198.51.100.7"] {
+        for near in [
+            "2001:db8:9:9::6",
+            "2001:db8:1:2::10",
+            "2001:db8:1:2::99",
+            "203.0.113.200",
+            "::ffff:203.0.113.9",
+            "198.51.100.7",
+        ] {
             assert!(!is_public(ip(near), &own), "{near}");
         }
         for far in ["2001:db8:1:3::1", "203.0.114.1", "198.51.100.8"] {

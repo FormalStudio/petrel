@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
@@ -10,7 +11,8 @@ use petrel_proto::{
     Attachment, Chat, GroupEvent, Message, Millis, Page, PartRef, Position, Reaction, ReactionKind, Service,
 };
 use rusqlite::types::Value as Sql;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Params, Row, params, vtab};
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, Error, OpenFlags, OptionalExtension, Params, Row, RowIndex, params, vtab};
 
 mod decode;
 #[cfg(test)]
@@ -45,6 +47,39 @@ fn service(name: Option<&str>) -> Service {
 pub struct ChatDb {
     db: Connection,
     home: PathBuf,
+    path: PathBuf,
+    /// Which file this is, whatever is at its path later.
+    file: Option<(u64, u64)>,
+}
+
+fn file_at(path: &Path) -> Option<(u64, u64)> {
+    std::fs::metadata(path).ok().map(|data| (data.dev(), data.ino()))
+}
+
+/// Text as it is, with a sign for each byte that is none. An error here would hide the whole message.
+fn lossy(row: &Row, column: impl RowIndex) -> Result<Option<String>> {
+    Ok(match row.get_ref(column)? {
+        ValueRef::Text(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
+        ValueRef::Integer(number) => Some(number.to_string()),
+        ValueRef::Real(number) => Some(number.to_string()),
+        ValueRef::Null | ValueRef::Blob(_) => None,
+    })
+}
+
+/// Leaves out a row that holds something else than it should. It would otherwise stop everything
+/// after it, now and after every start.
+fn readable<T>(row: Result<T>) -> Option<Result<T>> {
+    match row {
+        Err(
+            error @ (Error::FromSqlConversionFailure(..)
+            | Error::InvalidColumnType(..)
+            | Error::IntegralValueOutOfRange(..)),
+        ) => {
+            tracing::warn!(%error, "a row of the Messages database cannot be read");
+            None
+        }
+        row => Some(row),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,6 +105,13 @@ pub struct Search {
     pub limit: u32,
 }
 
+pub struct AttachmentFile {
+    pub path: PathBuf,
+    pub mime: Option<String>,
+    /// It is not on its way any more.
+    pub whole: bool,
+}
+
 /// What one reaction row does.
 #[derive(Clone, Debug)]
 pub struct ReactionRow {
@@ -91,7 +133,11 @@ const FROM: &str = "message m JOIN chat_message_join j ON j.message_id = m.ROWID
 /// Reactions are rows too, and are shown on the message they are for. A sticker (1000) that was
 /// put on a message stays a message of its own. Scheduled ones were not sent yet.
 const SHOWN: &str = "(m.associated_message_type IS NULL OR m.associated_message_type NOT BETWEEN 2000 AND 3999) \
-    AND m.schedule_type != 2";
+    AND (m.schedule_type IS NOT 2 OR m.is_sent = 1 \
+    AND m.date <= (CAST(strftime('%s', 'now') AS INTEGER) - 978307200) * 1000000000)";
+/// The rows Messages will send at a later time.
+const LATER: &str = "(m.schedule_type = 2 AND (m.is_sent IS NOT 1 \
+    OR m.date > (CAST(strftime('%s', 'now') AS INTEGER) - 978307200) * 1000000000))";
 
 struct Raw {
     message: Message,
@@ -107,6 +153,7 @@ struct Raw {
 impl ChatDb {
     /// `home` is the owner's home directory, which attachment paths start from.
     pub fn open(path: &Path, home: &Path) -> Result<Self> {
+        let file = file_at(path);
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
         db.busy_timeout(Duration::from_secs(5))?;
         db.set_prepared_statement_cache_capacity(64);
@@ -114,7 +161,12 @@ impl ChatDb {
         vtab::array::load_module(&db)?;
         // Opening does not read. This finds out now whether macOS lets us.
         db.query_row("SELECT count(*) FROM chat", [], |_| Ok(()))?;
-        Ok(Self { db, home: home.to_owned() })
+        Ok(Self { db, home: home.to_owned(), path: path.to_owned(), file })
+    }
+
+    /// Whether the file at the path is still the one that is open.
+    pub fn is_current(&self) -> bool {
+        self.file.is_some() && file_at(&self.path) == self.file
     }
 
     /// Changes when another connection wrote to the database.
@@ -134,6 +186,27 @@ impl ChatDb {
         self.db.query_row("SELECT ifnull(max(ROWID), 0) FROM message", [], |row| row.get(0))
     }
 
+    /// The highest number a row ever had. Deleting messages does not bring it down.
+    pub fn highest_row(&self) -> Result<i64> {
+        let sql = "SELECT max(ifnull((SELECT seq FROM sqlite_sequence WHERE name = 'message'), 0), \
+                   (SELECT ifnull(max(ROWID), 0) FROM message))";
+        self.db.query_row(sql, [], |row| row.get(0))
+    }
+
+    pub fn guids(&self, rows: impl IntoIterator<Item = i64>) -> Result<HashMap<i64, String>> {
+        let mut statement = self.db.prepare_cached("SELECT ROWID, guid FROM message WHERE ROWID IN rarray(?1)")?;
+        statement.query_map([list(rows)], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()
+    }
+
+    /// What is in the folder `~/<folder>` that an attachment has as its file.
+    pub fn names_in(&self, folder: &str) -> Result<HashSet<String>> {
+        let part = format!("/{folder}/");
+        let mut statement = self.db.prepare_cached("SELECT filename FROM attachment WHERE instr(filename, ?1)")?;
+        let rows = statement.query_map([&part], |row| lossy(row, 0))?;
+        let name = |path: String| Some(path.split_once(&part)?.1.split('/').next()?.to_owned());
+        rows.filter_map(|path| path.map(|path| path.and_then(name)).transpose()).collect()
+    }
+
     /// The login of the account that iMessages are sent from.
     pub fn account(&self) -> Result<Option<String>> {
         let sql = "SELECT account_login FROM chat WHERE service_name = 'iMessage' AND account_login != '' \
@@ -148,14 +221,14 @@ impl ChatDb {
     // Messages
 
     fn raw(row: &Row) -> Result<Raw> {
-        let text = |name: &str| row.get::<_, Option<String>>(name).map(|text| text.filter(|text| !text.is_empty()));
+        let text = |name: &str| lossy(row, name).map(|text| text.filter(|text| !text.is_empty()));
         let date = |name: &str| row.get::<_, Option<i64>>(name).map(|date| date.and_then(from_apple));
         let flag = |name: &str| row.get::<_, Option<i64>>(name).map(|flag| flag.is_some_and(|flag| flag != 0));
         let from_me = flag("is_from_me")?;
         let associated: i64 = row.get::<_, Option<i64>>("associated_message_type")?.unwrap_or(0);
         let target = text("associated_message_guid")?.map(|guid| part_ref(&guid));
         let reply = text("thread_originator_guid")?.map(|message| {
-            let part = row.get::<_, Option<String>>("thread_originator_part").ok().flatten();
+            let part = lossy(row, "thread_originator_part").ok().flatten();
             PartRef { message, part: part.and_then(|part| part.split(':').next()?.parse().ok()).unwrap_or(0) }
         });
         let message = Message {
@@ -184,7 +257,7 @@ impl ChatDb {
         Ok(Raw {
             message,
             files: flag("cache_has_attachments")?,
-            text: row.get("text")?,
+            text: lossy(row, "text")?,
             attributed: row.get("attributedBody")?,
             summary: row.get("message_summary_info")?,
             balloon: text("balloon_bundle_id")?,
@@ -197,14 +270,15 @@ impl ChatDb {
     fn messages(&self, rest: &str, parameters: impl Params) -> Result<Vec<Message>> {
         let sql = format!("SELECT {COLUMNS} FROM {FROM} WHERE {SHOWN} AND {rest}");
         let mut statement = self.db.prepare_cached(&sql)?;
-        let raws: Vec<Raw> = statement.query_map(parameters, Self::raw)?.collect::<Result<_>>()?;
-        let mut files = self.attachments(raws.iter().filter(|raw| raw.files).map(|raw| raw.message.row))?;
-        let mut reactions = self.reactions(&raws)?;
+        let raws: Vec<Raw> = statement.query_map(parameters, Self::raw)?.filter_map(readable).collect::<Result<_>>()?;
+        // One message can be in two chats, so what belongs to it is not taken out.
+        let files = self.attachments(raws.iter().filter(|raw| raw.files).map(|raw| raw.message.row))?;
+        let reactions = self.reactions(&raws)?;
         Ok(raws
             .into_iter()
             .map(|raw| {
                 let mut message = raw.message;
-                let attachments = files.remove(&message.row).unwrap_or_default();
+                let attachments = files.get(&message.row).cloned().unwrap_or_default();
                 if let Some(bundle) = &raw.balloon {
                     let guids: Vec<String> = attachments.iter().map(|file| file.guid.clone()).collect();
                     (message.link, message.app) = decode::balloon(bundle, raw.payload.as_deref(), &guids);
@@ -217,7 +291,7 @@ impl ChatDb {
                     summary: raw.summary.as_deref(),
                     attachments: attachments.into_iter().filter(|file| !own(file)).collect(),
                 });
-                message.reactions = reactions.remove(&message.guid).unwrap_or_default();
+                message.reactions = reactions.get(&message.guid).cloned().unwrap_or_default();
                 message
             })
             .collect())
@@ -249,13 +323,12 @@ impl ChatDb {
         )?;
         let mut rows = statement.query([rows])?;
         while let Some(row) = rows.next()? {
-            let path: Option<String> = row.get(3)?;
-            let name = row
-                .get::<_, Option<String>>(2)?
+            let path = lossy(row, 3)?;
+            let name = lossy(row, 2)?
                 .filter(|name| !name.is_empty())
                 .or_else(|| Some(Path::new(path.as_ref()?).file_name()?.to_string_lossy().into_owned()));
             let moving = (1..=4).contains(&row.get::<_, Option<i64>>(7)?.unwrap_or(0));
-            let mime = row.get::<_, Option<String>>(4)?.filter(|mime| !mime.is_empty());
+            let mime = lossy(row, 4)?.filter(|mime| !mime.is_empty());
             found.entry(row.get(0)?).or_default().push(Attachment {
                 guid: row.get(1)?,
                 name: name.unwrap_or_else(|| "file".to_owned()),
@@ -274,12 +347,15 @@ impl ChatDb {
         path.strip_prefix("~/").map_or_else(|| PathBuf::from(path), |rest| self.home.join(rest))
     }
 
-    /// Where the file of an attachment is, and its type.
-    pub fn attachment_file(&self, guid: &str) -> Result<Option<(PathBuf, Option<String>)>> {
-        let sql = "SELECT filename, mime_type FROM attachment WHERE guid = ?1";
-        let found: Option<(Option<String>, Option<String>)> =
-            self.db.query_row(sql, [guid], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
-        Ok(found.and_then(|(path, mime)| Some((self.on_disk(&path?), mime))))
+    pub fn attachment_file(&self, guid: &str) -> Result<Option<AttachmentFile>> {
+        let sql = "SELECT filename, mime_type, transfer_state FROM attachment WHERE guid = ?1";
+        let read = |row: &Row| {
+            let moving = (1..=4).contains(&row.get::<_, Option<i64>>(2)?.unwrap_or(0));
+            let path = lossy(row, 0)?.map(|path| self.on_disk(&path));
+            let mime = lossy(row, 1)?;
+            Ok(path.map(|path| AttachmentFile { path, mime, whole: !moving }))
+        };
+        Ok(self.db.query_row(sql, [guid], read).optional()?.flatten())
     }
 
     // Reactions
@@ -322,7 +398,7 @@ impl ChatDb {
         let mut statement = self.db.prepare_cached(&sql)?;
         let rows = statement.query_map(parameters, |row| {
             let kind: i64 = row.get(2)?;
-            let target = part_ref(&row.get::<_, String>(1)?);
+            let target = part_ref(&lossy(row, 1)?.unwrap_or_default());
             let from_me = row.get(4)?;
             Ok(ReactionRow {
                 target: target.message,
@@ -339,7 +415,7 @@ impl ChatDb {
                         6 => ReactionKind::Emoji,
                         _ => ReactionKind::Sticker,
                     },
-                    emoji: row.get(3)?,
+                    emoji: lossy(row, 3)?,
                     part: target.part,
                     from: if from_me { None } else { row.get(6)? },
                     from_me,
@@ -347,7 +423,7 @@ impl ChatDb {
                 },
             })
         })?;
-        rows.collect()
+        rows.filter_map(readable).collect()
     }
 
     // Chats
@@ -409,7 +485,7 @@ impl ChatDb {
             let is_group = row.get::<_, Option<i64>>(5)? == Some(43);
             let properties: Option<Vec<u8>> = row.get(8)?;
             let newest = if with_last { last.query_row([id], |row| row.get(0)).optional()? } else { None };
-            let identifier = row.get::<_, Option<String>>(2)?.unwrap_or_default();
+            let identifier = lossy(row, 2)?.unwrap_or_default();
             let group_id = row.get::<_, Option<String>>(3)?.filter(|_| is_group);
             let (muted, photo) = decode::properties(properties.as_deref());
             let pinned = pins.contains(&identifier) || group_id.as_ref().is_some_and(|id| pins.contains(id));
@@ -421,7 +497,7 @@ impl ChatDb {
                     group_id,
                     service: service(row.get::<_, Option<String>>(4)?.as_deref()),
                     is_group,
-                    name: row.get::<_, Option<String>>(6)?.filter(|name| !name.is_empty()),
+                    name: lossy(row, 6)?.filter(|name| !name.is_empty()),
                     members: members.remove(&id).unwrap_or_default(),
                     archived: row.get::<_, Option<bool>>(7)?.unwrap_or(false),
                     pinned,
@@ -535,7 +611,7 @@ impl ChatDb {
                 break;
             }
             let matches = wanted.is_empty()
-                || match row.get_ref(1)?.as_str_or_null()? {
+                || match lossy(row, 1)? {
                     Some(text) => text.to_lowercase().contains(&wanted),
                     None => row.get_ref(2)?.as_blob_or_null()?.is_some_and(|blob| {
                         let runs = typedstream::attributed_string(blob).unwrap_or_default();
@@ -574,15 +650,17 @@ impl ChatDb {
              m.schedule_type FROM message m WHERE m.ROWID > ?1 ORDER BY m.ROWID",
         )?;
         let rows = statement.query_map([row], |row| {
-            let kind: Option<i64> = row.get(2)?;
+            // Whatever is in it, the row has arrived.
+            let number = |column: usize| row.get::<_, Option<i64>>(column).unwrap_or(None);
+            let kind = number(2);
             let reaction = kind.is_some_and(|kind| (2000..4000).contains(&kind));
             let (placed, body, files): (bool, bool, bool) = (row.get(3)?, row.get(4)?, row.get(5)?);
             Ok(Arrival {
                 row: row.get(0)?,
-                date: from_apple(row.get::<_, Option<i64>>(1)?.unwrap_or(0)).unwrap_or(0),
+                date: from_apple(number(1).unwrap_or(0)).unwrap_or(0),
                 reaction,
                 complete: placed && (reaction || (body && files)),
-                scheduled: row.get::<_, Option<i64>>(6)? == Some(2),
+                scheduled: number(6) == Some(2),
             })
         })?;
         rows.collect()
@@ -592,34 +670,42 @@ impl ChatDb {
         Ok(self.reaction_rows("m.ROWID = ?1", [row])?.pop())
     }
 
-    /// The newest `limit` rows that are in a chat, with a digest of what can change in each.
+    /// The newest `limit` rows that are in a chat and not to be sent later, with a digest of what can change in each.
     pub fn digests(&self, limit: u32) -> Result<BTreeMap<i64, Known>> {
-        let mut statement = self.db.prepare_cached(
+        let sql = format!(
             "SELECT m.ROWID, m.guid, m.date_delivered, m.date_read, m.date_edited, m.date_retracted, m.error, m.is_sent, \
              m.was_delivered_quietly, m.did_notify_recipient, m.schedule_type, length(m.text), length(m.attributedBody), \
              length(m.payload_data), length(m.message_summary_info), CASE WHEN m.cache_has_attachments THEN \
              (SELECT group_concat(a.guid || a.transfer_state || a.total_bytes) FROM message_attachment_join j \
              JOIN attachment a ON a.ROWID = j.attachment_id WHERE j.message_id = m.ROWID) END \
              FROM message m WHERE EXISTS (SELECT 1 FROM chat_message_join j WHERE j.message_id = m.ROWID) \
-             ORDER BY m.ROWID DESC LIMIT ?1",
-        )?;
+             AND {LATER} IS NOT 1 ORDER BY m.ROWID DESC LIMIT ?1"
+        );
+        let mut statement = self.db.prepare_cached(&sql)?;
         let mut rows = statement.query([limit])?;
         let mut digests = BTreeMap::new();
         while let Some(row) = rows.next()? {
             // Stored between runs, so it may not depend on the run: `DefaultHasher::new` has fixed keys.
             let mut hasher = DefaultHasher::new();
             for column in 2..15 {
-                row.get::<_, Option<i64>>(column)?.hash(&mut hasher);
+                row.get::<_, Option<i64>>(column).unwrap_or(None).hash(&mut hasher);
             }
-            row.get_ref(15)?.as_str_or_null()?.hash(&mut hasher);
-            digests.insert(row.get(0)?, Known { guid: row.get(1)?, digest: hasher.finish() as i64 });
+            lossy(row, 15)?.hash(&mut hasher);
+            digests.insert(
+                row.get(0)?,
+                Known { guid: lossy(row, 1)?.unwrap_or_default(), digest: hasher.finish() as i64 },
+            );
         }
         Ok(digests)
     }
 
-    /// How many messages are in a chat. A deleted one keeps its row for a month and leaves its chat.
+    /// How many messages are in a chat, without the ones to be sent later. A deleted one keeps its row for a month and leaves its chat.
     pub fn placed_count(&self) -> Result<u32> {
-        self.db.query_row("SELECT count(DISTINCT message_id) FROM chat_message_join", [], |row| row.get(0))
+        let sql = format!(
+            "SELECT (SELECT count(DISTINCT message_id) FROM chat_message_join) - (SELECT count(*) FROM message m \
+             WHERE {LATER} AND EXISTS (SELECT 1 FROM chat_message_join j WHERE j.message_id = m.ROWID))"
+        );
+        self.db.prepare_cached(&sql)?.query_row([], |row| row.get(0))
     }
 
     pub fn placed(&self) -> Result<HashSet<i64>> {
@@ -668,15 +754,13 @@ fn part_ref(guid: &str) -> PartRef {
 }
 
 fn group_event(row: &Row) -> Result<Option<GroupEvent>> {
-    let who = || row.get::<_, Option<String>>("other");
+    let who = || lossy(row, "other");
     let action = row.get::<_, Option<i64>>("group_action_type")?.unwrap_or(0);
     Ok(match (row.get::<_, Option<i64>>("item_type")?.unwrap_or(0), action) {
         (0, _) => None,
         (1, 0) => Some(GroupEvent::Added { who: who()? }),
         (1, 1) => Some(GroupEvent::Removed { who: who()? }),
-        (2, _) => Some(GroupEvent::Renamed {
-            name: row.get::<_, Option<String>>("group_title")?.filter(|name| !name.is_empty()),
-        }),
+        (2, _) => Some(GroupEvent::Renamed { name: lossy(row, "group_title")?.filter(|name| !name.is_empty()) }),
         (3, 0) => Some(GroupEvent::Left),
         (3, 1) => Some(GroupEvent::PhotoChanged),
         (3, 2) => Some(GroupEvent::PhotoRemoved),

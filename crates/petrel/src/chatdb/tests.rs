@@ -249,3 +249,15 @@ fn pins_are_read_from_the_preferences() {
     pins.to_file_binary(folder.join("com.apple.messages.pinning.plist")).unwrap();
     assert!(fixture.open().chats().unwrap().iter().all(|chat| chat.pinned));
 }
+
+#[test]
+fn a_message_in_two_chats_is_whole_in_both() {
+    let fixture = Fixture::new();
+    let row = fixture.say(said("M", "x", Some(1), T));
+    fixture.attach(row, "F", "f.txt", "text/plain", Some(b"f"));
+    fixture.react("M", 2000, Some(1), None, T + 1);
+    fixture.place(row, 2);
+    let messages = fixture.open().messages_by_row([row]).unwrap();
+    assert_eq!(messages.len(), 2);
+    assert!(messages.iter().all(|message| message.attachments().count() == 1 && message.reactions.len() == 1));
+}

@@ -87,7 +87,7 @@ impl App {
     {
         let app = self.clone();
         let read = tokio::task::spawn_blocking(move || {
-            let reader = get!(app.readers.lock()).pop();
+            let reader = get!(app.readers.lock()).pop().filter(ChatDb::is_current);
             let reader = reader.map_or_else(|| app.open_messages(), Ok)?;
             let result = reader.snapshot(read);
             // One that failed can be of a database that is gone.

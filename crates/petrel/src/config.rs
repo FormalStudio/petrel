@@ -27,6 +27,9 @@ pub struct Config {
     pub webhook_hosts: Vec<String>,
 }
 
+/// Where Messages can read a file, in the home directory. A folder for each send.
+pub const OUTGOING: &str = "Library/Messages/Attachments/Petrel";
+
 /// Where everything is.
 #[derive(Clone, Debug)]
 pub struct Paths {
@@ -65,7 +68,7 @@ impl Paths {
 
     /// Messages may not read files from everywhere. It may from its own folder.
     pub fn outgoing(&self) -> PathBuf {
-        self.home.join("Library/Messages/Attachments/Petrel")
+        self.home.join(OUTGOING)
     }
 
     pub fn config(&self) -> Result<Config> {

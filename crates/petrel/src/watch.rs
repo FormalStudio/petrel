@@ -1,12 +1,12 @@
 //! Works out what changed in the Messages database.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::{Duration, Instant};
 
 use petrel_proto::{Chat, EventBody, Message, Millis, ReactionChange};
 
-use crate::chatdb::ChatDb;
+use crate::chatdb::{ChatDb, Known};
 use crate::journal::{Job, Journal, Order, Watched, WatchedChange, maybe_sent};
 
 /// How many of the newest rows are checked for changes. Receipts, edits and downloads happen to those.
@@ -17,6 +17,8 @@ const PATIENCE: Duration = Duration::from_secs(2);
 const PLACE_PATIENCE: Duration = Duration::from_secs(60);
 /// When a message that is older than this arrives, it is said to be late.
 const LATE: Millis = 30_000;
+/// A row that shows up after others came is a new message when it is not older than this.
+const RECENT: Millis = 3_600_000;
 /// How long a send may take to show up in the database.
 const CONFIRM: Millis = 60_000;
 
@@ -31,7 +33,9 @@ pub struct Watcher {
 impl Watcher {
     pub fn new(db: ChatDb, journal: &Journal) -> anyhow::Result<Self> {
         let mut state = journal.watched()?;
-        if state.as_ref().is_some_and(|state| state.last_row > db.last_row().unwrap_or(i64::MAX) + 1000) {
+        if let Some(known) = &state
+            && is_another(&db, known)?
+        {
             tracing::warn!("the Messages database was replaced, starting over");
             journal.start_over()?;
             state = None;
@@ -54,6 +58,11 @@ impl Watcher {
         Ok(Self { db, state, pending: BTreeMap::new(), starting: true })
     }
 
+    /// Whether this is still the database that is at its path.
+    pub fn is_current(&self) -> bool {
+        self.db.is_current()
+    }
+
     pub fn version(&self) -> anyhow::Result<i64> {
         Ok(self.db.version()?)
     }
@@ -70,7 +79,10 @@ impl Watcher {
         let (change, mut events) = db.snapshot(|db| read(db, state, pending, window, *starting, now))?;
         let mut open = journal.handed()?;
         for event in &mut events {
-            if let EventBody::Message { message, send, .. } = event
+            let EventBody::Message { message, send, .. } = event else { continue };
+            // `confirm` can have been faster.
+            *send = if message.from_me { journal.sender_of(&message.guid)? } else { None };
+            if send.is_none()
                 && let Some(at) = open.iter().position(|job| is_of(job, message))
             {
                 *send = Some(open.remove(at).id);
@@ -100,12 +112,31 @@ impl Watcher {
             }
             if let Some(message) = found {
                 journal.finish(&job, petrel_proto::SendState::Sent { message: Box::new(message) })?;
-            } else if job.handed_at.is_none_or(|at| crate::journal::now() - at > CONFIRM) {
+            } else if job.handed_at.is_some_and(|at| crate::journal::now() - at > CONFIRM) {
                 journal.finish(&job, maybe_sent("Messages took the message and never showed it"))?;
             }
         }
         Ok(())
     }
+}
+
+/// Whether the database is not the one that was watched before. Its rows are numbered once and for all,
+/// and a number is never used again.
+fn is_another(db: &ChatDb, known: &Watched) -> rusqlite::Result<bool> {
+    if db.highest_row()? < known.last_row {
+        return Ok(true);
+    }
+    let sample: Vec<_> = known.rows.iter().rev().take(50).collect();
+    let guids = db.guids(sample.iter().map(|(row, _)| **row))?;
+    let same = |(row, known): &(&i64, &Known)| guids.get(row).map(|guid| *guid == known.guid);
+    Ok(!sample.is_empty() && (guids.is_empty() || sample.iter().any(|entry| same(entry) == Some(false))))
+}
+
+/// A text as it is compared. Messages keeps a place for a file as a character, and a script passes on
+/// no NUL.
+fn comparable(text: &str) -> String {
+    let text: String = text.replace("\r\n", "\n").replace('\r', "\n");
+    text.chars().filter(|c| !matches!(c, '\0' | '\u{fffc}')).collect::<String>().trim().to_owned()
 }
 
 /// Whether `message` is what `job` sent.
@@ -122,7 +153,9 @@ fn is_of(job: &Job, message: &Message) -> bool {
         }
         Order::New { addresses, text } => {
             let there = match &addresses[..] {
-                [address] => message.chat.ends_with(&format!(";-;{address}")),
+                [address] => {
+                    message.chat.rsplit_once(";-;").is_some_and(|(_, there)| there.eq_ignore_ascii_case(address))
+                }
                 _ => message.chat.contains(";+;"),
             };
             if !there {
@@ -135,7 +168,7 @@ fn is_of(job: &Job, message: &Message) -> bool {
         return message.attachments().any(|file| file.name == name);
     }
     let sent = message.text();
-    text.is_some_and(|text| text.trim() == sent.trim())
+    text.is_some_and(|text| comparable(text) == comparable(&sent))
 }
 
 fn read(
@@ -188,7 +221,7 @@ fn read(
     }
 
     let mut changed = Vec::new();
-    let mut added = 0;
+    let mut appeared = BTreeSet::new();
     for (row, known) in rows {
         if pending.contains_key(&row) {
             continue;
@@ -197,17 +230,26 @@ fn read(
         if old == Some(&known) {
             continue;
         }
-        added += usize::from(old.is_none());
+        if old.is_none() {
+            appeared.insert(row);
+        }
         if !arrived.iter().any(|arrival| arrival.row == row) {
             changed.push(row);
         }
         change.rows.push((row, known));
     }
     for message in db.messages_by_row(changed)? {
-        events.push(EventBody::MessageChanged { message: Box::new(message), reaction: None });
+        let age = crate::journal::now() - message.date;
+        // It got its chat late, or was one to send later. An old one was deleted and brought back.
+        if appeared.contains(&message.row) && age < RECENT {
+            let late_ms = (age > LATE).then_some(age);
+            events.push(EventBody::Message { message: Box::new(message), late_ms, send: None });
+        } else {
+            events.push(EventBody::MessageChanged { message: Box::new(message), reaction: None });
+        }
     }
 
-    let waiting = pending.len();
+    let (added, waiting) = (appeared.len(), pending.len());
     let count = db.placed_count()? as usize;
     if count < state.rows.len() + added || count > state.rows.len() + added + waiting {
         let placed = db.placed()?;
@@ -404,5 +446,115 @@ mod tests {
             panic!()
         };
         assert_eq!((chat.guid.as_str(), chat.unread, chat.last_message.unwrap().guid), (DM, 0, "OLD".into()));
+    }
+
+    #[test]
+    fn a_replaced_database_is_noticed_whether_it_is_larger_or_smaller() {
+        let setup = Setup::new();
+        let epoch = setup.journal.position().unwrap().0;
+        assert!(setup.watcher.is_current());
+        let other = Fixture::new();
+        for n in 0..5 {
+            let guid = format!("OTHER-{n}");
+            other.say(Said { chat: 1, guid: &guid, text: Some("x"), from: Some(1), date: millis() });
+        }
+        Watcher::new(other.open(), &setup.journal).unwrap();
+        let larger = setup.journal.position().unwrap().0;
+        assert_ne!(larger, epoch);
+        // Deleting the newest message is no replacement.
+        other.db.execute("DELETE FROM message WHERE ROWID = 5", []).unwrap();
+        Watcher::new(other.open(), &setup.journal).unwrap();
+        assert_eq!(setup.journal.position().unwrap().0, larger);
+        Watcher::new(setup.fixture.open(), &setup.journal).unwrap();
+        assert_ne!(setup.journal.position().unwrap().0, larger);
+        std::fs::rename(other.path(), setup.fixture.path()).unwrap();
+        assert!(!setup.watcher.is_current());
+    }
+
+    #[test]
+    fn an_event_names_its_send_also_when_the_send_was_confirmed_first() {
+        let mut setup = Setup::new();
+        let message = NewMessage { id: "1".into(), text: Some("ok".into()), ..NewMessage::default() };
+        setup.journal.accept("1", &Order::Chat { chat: DM.into(), message }).unwrap();
+        let job = setup.journal.next_queued().unwrap().unwrap();
+        setup.journal.hand_over(&job, 1).unwrap();
+        setup.say("A", Some("ok"), None, millis());
+        setup.watcher.confirm(&setup.journal).unwrap();
+        let events = setup.tick();
+        assert!(events.iter().any(|event| matches!(event, EventBody::Message { send: Some(id), .. } if id == "1")));
+    }
+
+    #[test]
+    fn a_send_is_found_whatever_messages_did_to_its_text_and_address() {
+        let mut setup = Setup::new();
+        let order = Order::New { addresses: vec!["Ben@Example.com".into()], text: "a\0\r\nb ".into() };
+        setup.journal.accept("1", &order).unwrap();
+        let job = setup.journal.next_queued().unwrap().unwrap();
+        setup.journal.hand_over(&job, 1).unwrap();
+        let sql = "INSERT INTO chat (ROWID, guid, style, chat_identifier) VALUES (3, 'any;-;ben@example.com', 45, 'b')";
+        setup.fixture.db.execute(sql, []).unwrap();
+        setup.fixture.say(Said { chat: 3, guid: "A", text: Some("a\nb"), from: None, date: millis() });
+        setup.tick();
+        assert!(matches!(setup.journal.send("1").unwrap().unwrap().state, SendState::Sent { .. }));
+    }
+
+    #[test]
+    fn a_send_is_only_given_up_a_minute_after_messages_was_asked() {
+        let mut setup = Setup::new();
+        let message = NewMessage { id: "1".into(), text: Some("ok".into()), ..NewMessage::default() };
+        setup.journal.accept("1", &Order::Chat { chat: DM.into(), message }).unwrap();
+        let job = setup.journal.next_queued().unwrap().unwrap();
+        setup.journal.hand_over(&job, 1).unwrap();
+        setup.tick();
+        assert_eq!(setup.journal.handed().unwrap()[0].handed_at, None);
+        setup.journal.handed_over(&job).unwrap();
+        assert!(setup.journal.handed().unwrap()[0].handed_at.is_some());
+    }
+
+    #[test]
+    fn a_row_that_is_no_text_stops_nothing() {
+        let mut setup = Setup::new();
+        setup.say("BAD", Some("x"), Some(1), millis());
+        setup.fixture.set(2, "text = CAST(x'6869ff' AS TEXT)");
+        setup.say("WORSE", Some("x"), Some(1), millis());
+        setup.fixture.set(3, "date_read = 'soon'");
+        setup.say("GOOD", Some("x"), Some(1), millis());
+        let guids: Vec<_> = setup
+            .tick()
+            .into_iter()
+            .filter_map(|event| match event {
+                EventBody::Message { message, .. } => Some((message.guid.clone(), message.text())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(guids, [("BAD".into(), "hi\u{fffd}".into()), ("GOOD".into(), "x".into())]);
+        assert!(setup.tick().is_empty());
+        assert_eq!(
+            setup
+                .fixture
+                .open()
+                .search(&crate::chatdb::Search { limit: 9, ..Default::default() })
+                .unwrap()
+                .messages
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn what_gets_its_chat_late_or_was_sent_later_is_a_new_message() {
+        let mut setup = Setup::new();
+        let start = Instant::now();
+        let said = Said { chat: 1, guid: "LOST", text: Some("x"), from: Some(1), date: millis() };
+        let lost = setup.fixture.row(&said);
+        let later = setup.say("LATER", Some("y"), None, millis() + 900_000);
+        setup.fixture.set(later, "schedule_type = 2, is_sent = 0");
+        assert!(setup.tick_at(start).is_empty());
+        assert!(setup.tick_at(start + PLACE_PATIENCE).is_empty());
+        setup.fixture.place(lost, 1);
+        assert!(matches!(&setup.tick()[..], [EventBody::Message { message, .. }] if message.guid == "LOST"));
+        setup.fixture.set(later, "is_sent = 1, date = date - 1000000000000");
+        assert!(matches!(&setup.tick()[..], [EventBody::Message { message, .. }] if message.guid == "LATER"));
+        assert!(setup.tick().is_empty());
     }
 }

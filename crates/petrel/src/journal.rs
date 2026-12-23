@@ -46,6 +46,7 @@ pub enum Order {
 pub struct Job {
     pub id: String,
     pub order: Order,
+    /// When Messages had been asked. None while it is being asked.
     pub handed_at: Option<Millis>,
     /// The newest row before it was handed over: its own comes after.
     pub after_row: i64,
@@ -98,7 +99,11 @@ impl Journal {
     pub fn open(path: &Path) -> Result<Self> {
         let db = Connection::open(path)?;
         db.pragma_update(None, "journal_mode", "wal")?;
-        db.pragma_update(None, "synchronous", "normal")?;
+        // What was sent or told to a client may not be forgotten when the power goes. On a Mac only
+        // `fullfsync` gets it past the cache of the disk.
+        db.pragma_update(None, "synchronous", "full")?;
+        db.pragma_update(None, "fullfsync", true)?;
+        db.pragma_update(None, "checkpoint_fullfsync", true)?;
         db.execute_batch(
             "BEGIN;
              CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value) WITHOUT ROWID;
@@ -118,9 +123,11 @@ impl Journal {
              COMMIT;",
         )?;
         let journal = Self { db: Mutex::new(db), frames: broadcast::channel(4096).0 };
-        journal
-            .lock()
-            .execute("INSERT OR IGNORE INTO meta VALUES ('epoch', ?1)", [uuid::Uuid::new_v4().to_string()])?;
+        let epoch = uuid::Uuid::new_v4().to_string();
+        journal.lock().execute("INSERT OR IGNORE INTO meta VALUES ('epoch', ?1)", [epoch])?;
+        // Petrel stopped while it handed these over.
+        let sql = "UPDATE sends SET handed_at = ?1 WHERE state = 'handed' AND handed_at IS NULL";
+        journal.lock().execute(sql, [now()])?;
         Ok(journal)
     }
 
@@ -135,11 +142,14 @@ impl Journal {
 
     // Events
 
-    /// Writes the events together with what `also` writes, and sends them out in order.
-    fn record(&self, bodies: Vec<EventBody>, also: impl FnOnce(&Transaction) -> Result<()>) -> Result<()> {
+    /// Writes the events together with what `also` writes, and sends them out in order. When `also` says
+    /// that it does not apply any more, nothing happens.
+    fn record(&self, bodies: Vec<EventBody>, also: impl FnOnce(&Transaction) -> Result<bool>) -> Result<bool> {
         let mut db = self.lock();
         let transaction = db.transaction()?;
-        also(&transaction)?;
+        if !also(&transaction)? {
+            return Ok(false);
+        }
         let mut seq = last_seq(&transaction)?;
         let mut frames = Vec::with_capacity(bodies.len());
         for body in bodies {
@@ -161,11 +171,11 @@ impl Journal {
         for frame in frames {
             let _ = self.frames.send(frame);
         }
-        Ok(())
+        Ok(true)
     }
 
     pub fn publish(&self, body: EventBody) -> Result<()> {
-        self.record(vec![body], |_| Ok(()))
+        self.record(vec![body], |_| Ok(true)).map(drop)
     }
 
     /// Goes to who is connected now and is not kept.
@@ -234,8 +244,9 @@ impl Journal {
             for guid in &change.removed_chats {
                 db.prepare_cached("DELETE FROM chats WHERE guid = ?1")?.execute([guid])?;
             }
-            Ok(())
+            Ok(true)
         })
+        .map(drop)
     }
 
     /// Forgets everything about the Messages database, for when it was replaced by another one.
@@ -254,6 +265,11 @@ impl Journal {
     pub fn accept(&self, id: &str, order: &Order) -> Result<Accepted> {
         let mut db = self.lock();
         let transaction = db.transaction()?;
+        // It is to be sent later, and would then find its id taken.
+        let sql = "SELECT EXISTS (SELECT 1 FROM scheduled WHERE id = ?1)";
+        if transaction.query_row(sql, [id], |row| row.get(0))? {
+            return Ok(Accepted::Conflict);
+        }
         let accepted = accept(&transaction, id, order)?;
         transaction.commit()?;
         Ok(accepted)
@@ -267,7 +283,12 @@ impl Journal {
 
     /// Makes sure that nothing is sent under this id any more. A request that comes later finds it failed.
     pub fn close(&self, id: &str) -> Result<Send> {
-        let state = not_sent("it was given up before it arrived");
+        let state = not_sent("it was given up before it was sent");
+        let queued = "SELECT id, job, handed_at, after_row FROM sends WHERE state = 'queued' AND id = ?1";
+        let queued = self.lock().query_row(queued, [id], job).optional()?;
+        if let Some(job) = queued {
+            self.set_state(&job, "queued", state.clone(), None)?;
+        }
         let send = Send { id: id.to_owned(), chat: None, state };
         // `null` is no order: whatever comes under this id gets this answer.
         let sql = "INSERT OR IGNORE INTO sends (id, job, send, state, created) VALUES (?1, 'null', ?2, 'failed', ?3)";
@@ -287,15 +308,22 @@ impl Journal {
         statement.query_map([], job)?.collect()
     }
 
-    pub fn hand_over(&self, job: &Job, after_row: i64) -> Result<()> {
-        self.set_state(job, SendState::Handed, Some(after_row))
+    /// Comes before Messages is asked. False when the send was given up meanwhile.
+    pub fn hand_over(&self, job: &Job, after_row: i64) -> Result<bool> {
+        self.set_state(job, "queued", SendState::Handed, Some(after_row))
+    }
+
+    /// Messages was asked, so from now on its row can be expected.
+    pub fn handed_over(&self, job: &Job) -> Result<()> {
+        self.lock().execute("UPDATE sends SET handed_at = ?2 WHERE id = ?1", params![job.id, now()]).map(drop)
     }
 
     pub fn finish(&self, job: &Job, state: SendState) -> Result<()> {
-        self.set_state(job, state, None)
+        self.set_state(job, "handed", state, None).map(drop)
     }
 
-    fn set_state(&self, job: &Job, state: SendState, after_row: Option<i64>) -> Result<()> {
+    /// Does nothing when the send is not in the state `from` any more.
+    fn set_state(&self, job: &Job, from: &str, state: SendState, after_row: Option<i64>) -> Result<bool> {
         let chat = match (&state, &job.order) {
             (SendState::Sent { message }, _) => Some(message.chat.clone()),
             (_, Order::Chat { chat, .. }) => Some(chat.clone()),
@@ -310,18 +338,23 @@ impl Journal {
         let send = Send { id: job.id.clone(), chat, state };
         let json = to_json(&send);
         self.record(vec![EventBody::Send { send }], |db| {
-            db.execute(
-                "UPDATE sends SET send = ?2, state = ?3, message = ?4, after_row = ifnull(?5, after_row), \
-                 handed_at = CASE WHEN ?5 IS NULL THEN handed_at ELSE ?6 END WHERE id = ?1",
-                params![job.id, json, name, message, after_row, now()],
+            let changed = db.execute(
+                "UPDATE sends SET send = ?2, state = ?3, message = ?4, after_row = ifnull(?5, after_row) \
+                 WHERE id = ?1 AND state = ?6",
+                params![job.id, json, name, message, after_row, from],
             )?;
-            Ok(())
+            Ok(changed > 0)
         })
     }
 
     /// Whether another send has this message as its own.
     pub fn is_claimed(&self, message: &str) -> Result<bool> {
         self.lock().query_row("SELECT EXISTS (SELECT 1 FROM sends WHERE message = ?1)", [message], |row| row.get(0))
+    }
+
+    /// The send that has this message as its own.
+    pub fn sender_of(&self, message: &str) -> Result<Option<String>> {
+        self.lock().query_row("SELECT id FROM sends WHERE message = ?1", [message], |row| row.get(0)).optional()
     }
 
     pub fn forget_old_sends(&self) -> Result<()> {
@@ -338,7 +371,8 @@ impl Journal {
         let sql = "INSERT INTO scheduled VALUES (?1, ?2, ?3, ?4) ON CONFLICT (id) DO UPDATE SET \
                    chat = excluded.chat, text = excluded.text, at = excluded.at";
         self.record(vec![EventBody::Scheduled], |db| {
-            db.execute(sql, params![entry.id, entry.chat, entry.text, entry.at]).map(drop)
+            db.execute(sql, params![entry.id, entry.chat, entry.text, entry.at])?;
+            Ok(true)
         })?;
         Ok(true)
     }
@@ -484,7 +518,8 @@ mod tests {
         assert!(matches!(journal.accept("1", &order("hi")).unwrap(), Accepted::Repeated(_)));
         assert_eq!(journal.accept("1", &order("ho")).unwrap(), Accepted::Conflict);
         let job = journal.next_queued().unwrap().unwrap();
-        journal.hand_over(&job, 7).unwrap();
+        assert!(journal.hand_over(&job, 7).unwrap());
+        assert!(!journal.hand_over(&job, 8).unwrap(), "it is handed over once");
         assert!(journal.next_queued().unwrap().is_none());
         assert_eq!(journal.handed().unwrap()[0].after_row, 7);
         journal.finish(&job, maybe_sent("crash")).unwrap();
@@ -501,7 +536,13 @@ mod tests {
         assert!(matches!(send.state, SendState::Failed { reached: Reached::No, .. }));
         assert!(journal.next_queued().unwrap().is_none());
         journal.accept("2", &order("hi")).unwrap();
-        assert_eq!(journal.close("2").unwrap().state, SendState::Queued);
+        let job = journal.next_queued().unwrap().unwrap();
+        assert!(matches!(journal.close("2").unwrap().state, SendState::Failed { reached: Reached::No, .. }));
+        assert!(!journal.hand_over(&job, 1).unwrap(), "the outbox had it in its hands already");
+        journal.accept("3", &order("hi")).unwrap();
+        let job = journal.next_queued().unwrap().unwrap();
+        journal.hand_over(&job, 1).unwrap();
+        assert_eq!(journal.close("3").unwrap().state, SendState::Handed, "too late");
     }
 
     #[test]
@@ -529,6 +570,7 @@ mod tests {
         let journal = Journal::open(Path::new(":memory:")).unwrap();
         let entry = Scheduled { id: "s".into(), chat: "c".into(), text: "later".into(), at: 100 };
         assert!(journal.schedule(&entry).unwrap());
+        assert_eq!(journal.accept("s", &order("hi")).unwrap(), Accepted::Conflict, "its id is taken");
         assert_eq!(journal.send_due(99).unwrap(), 0);
         assert_eq!((journal.send_due(100).unwrap(), journal.send_due(100).unwrap()), (1, 0));
         assert_eq!(journal.next_queued().unwrap().unwrap().id, "s");

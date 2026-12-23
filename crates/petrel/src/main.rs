@@ -5,6 +5,7 @@ mod bench;
 mod chatdb;
 mod config;
 mod contacts;
+mod doors;
 mod driver;
 mod journal;
 mod link;
@@ -100,7 +101,13 @@ fn host_name() -> Option<String> {
     Some(String::from_utf8(output.stdout).ok()?.trim().to_owned()).filter(|name| !name.is_empty())
 }
 
+/// How long a connection may take to its first request, and to answer when it is asked for a sign of life.
+const PATIENCE: Duration = Duration::from_secs(10);
+/// How long a connection stays open for another request.
+const IDLE: Duration = Duration::from_secs(90);
+
 async fn serve(paths: Paths) -> Result<()> {
+    doors::allow_files();
     let config = paths.config()?;
     let identity = Identity::load(&paths, &config)?;
     // Before anything else, so that a missing permission is the one thing that is said.
@@ -153,7 +160,14 @@ async fn serve(paths: Paths) -> Result<()> {
 
     let address = config.listen.unwrap_or(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port(&config))));
     tracing::info!(%address, version = env!("CARGO_PKG_VERSION"), "listening");
-    let server = axum_server::bind_rustls(address, tls).serve(api::router(app).into_make_service());
+    let mut server = axum_server::bind_rustls(address, tls)
+        .first_request_timeout(PATIENCE)
+        .map(|tls| doors::Doors::new(tls, doors::CONNECTIONS));
+    let http = server.http_builder();
+    http.http1().header_read_timeout(IDLE);
+    // Finds out when the other end is gone without a word.
+    http.http2().keep_alive_interval(Some(Duration::from_secs(30))).keep_alive_timeout(PATIENCE);
+    let server = server.serve(api::router(app).into_make_service());
     // launchd starts it again, which is better than a server that looks alive and sees nothing.
     tokio::select! {
         result = server => result.with_context(|| format!("{address} cannot be used")),

@@ -11,6 +11,7 @@ use tokio::process::Command;
 use tokio::sync::Semaphore;
 
 use crate::app::{App, Result};
+use crate::chatdb::AttachmentFile;
 use crate::driver::Refusal;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -24,16 +25,24 @@ pub enum Form {
 /// Converting takes a core each.
 static CONVERTING: Semaphore = Semaphore::const_new(3);
 
-pub async fn file(app: &Arc<App>, guid: String, form: Form, size: Option<u32>) -> Result<(PathBuf, String)> {
+pub struct Served {
+    pub path: PathBuf,
+    pub mime: String,
+    /// It will not change any more.
+    pub whole: bool,
+}
+
+pub async fn file(app: &Arc<App>, guid: String, form: Form, size: Option<u32>) -> Result<Served> {
     let gone = || Refusal::new(ErrorCode::NotFound, "the file is not on the Mac");
     let found = app.read(move |db| db.attachment_file(&guid)).await?;
-    let (path, mime) = found.ok_or_else(|| Refusal::new(ErrorCode::NotFound, "there is no such attachment"))?;
+    let AttachmentFile { path, mime, whole } =
+        found.ok_or_else(|| Refusal::new(ErrorCode::NotFound, "there is no such attachment"))?;
     let data = tokio::fs::metadata(&path).await.map_err(|_| gone())?;
     if !data.is_file() {
         return Err(gone());
     }
     let mime = mime.unwrap_or_else(|| "application/octet-stream".to_owned());
-    let Some(change) = change(&mime, form, size) else { return Ok((path, mime)) };
+    let Some(change) = change(&mime, form, size) else { return Ok(Served { path, mime, whole }) };
     let mut key = Sha256::new();
     key.update(path.as_os_str().as_encoded_bytes());
     key.update(format!("{change:?} {:?} {}", data.modified().ok(), data.len()));
@@ -42,7 +51,7 @@ pub async fn file(app: &Arc<App>, guid: String, form: Form, size: Option<u32>) -
     if !tokio::fs::try_exists(&made).await.unwrap_or(false) {
         convert(&path, &made, change).await?;
     }
-    Ok((made, change.mime().to_owned()))
+    Ok(Served { path: made, mime: change.mime().to_owned(), whole })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -100,30 +109,64 @@ async fn convert(from: &Path, to: &Path, change: Change) -> Result<()> {
     let failed = || Refusal::new(ErrorCode::Failed, "the file could not be converted");
     let _turn = CONVERTING.acquire().await.map_err(|_| failed())?;
     // Under another name until it is whole. The program goes by the extension.
-    let half = to.with_file_name(format!("{}.{}", uuid::Uuid::new_v4(), change.extension()));
-    let mut command = match change {
-        Change::Picture(format, size) => {
-            let mut command = Command::new("/usr/bin/sips");
-            command.args(["-s", "format", if format == Format::Png { "png" } else { "jpeg" }]);
-            if let Some(size) = size {
-                command.args(["-Z", &size.to_string()]);
-            }
-            command.arg(from).arg("--out").arg(&half);
-            command
-        }
-        Change::Sound => {
-            let mut command = Command::new("/usr/bin/afconvert");
-            command.args(["-f", "m4af", "-d", "aac"]).arg(from).arg(&half);
-            command
-        }
+    let work = uuid::Uuid::new_v4();
+    let half = to.with_file_name(format!("{work}.{}", change.extension()));
+    // A copy in the one folder the converter may use. Its name does not show in the list of processes,
+    // which every account of the Mac can read. On APFS it takes no time and no space.
+    let mut copy = to.with_file_name(format!("{work}-original"));
+    if let Some(extension) = from.extension() {
+        copy.set_extension(extension);
+    }
+    let converted = match tokio::fs::copy(from, &copy).await {
+        Ok(_) => run(&copy, &half, change).await,
+        Err(_) => false,
     };
-    let output = tokio::time::timeout(Duration::from_secs(60), command.kill_on_drop(true).output()).await;
-    let done = matches!(&output, Ok(Ok(output)) if output.status.success());
-    if done && tokio::fs::rename(&half, to).await.is_ok() {
+    let _ = tokio::fs::remove_file(&copy).await;
+    if converted && tokio::fs::rename(&half, to).await.is_ok() {
         return Ok(());
     }
     let _ = tokio::fs::remove_file(&half).await;
     Err(failed())
+}
+
+/// The files come from strangers and Petrel can read everything of the owner's, so what opens them gets
+/// neither the network nor anything in the home directory outside the folder it works in. sips fails when it
+/// cannot write temporary files.
+fn sandboxed(program: &str, folder: &Path) -> Option<Command> {
+    let quoted = |path: &Path| Some(format!("{:?}", path.to_str()?));
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let temporary = std::env::temp_dir().canonicalize().ok()?;
+    let (home, folder, temporary) = (quoted(&home)?, quoted(folder)?, quoted(&temporary)?);
+    let rules = format!(
+        "(version 1)(allow default)(deny network*)(deny appleevent-send)(deny process-fork)(deny file-write*)\
+         (deny file-read* (subpath {home}))(allow file-read* file-write* (subpath {folder}))\
+         (allow file-write* (subpath {temporary}) (literal \"/dev/null\"))(allow file-read-metadata)"
+    );
+    let mut command = Command::new("/usr/bin/sandbox-exec");
+    command.arg("-p").arg(rules).arg(program);
+    Some(command)
+}
+
+async fn run(from: &Path, to: &Path, change: Change) -> bool {
+    let program = match change {
+        Change::Picture(..) => "/usr/bin/sips",
+        Change::Sound => "/usr/bin/afconvert",
+    };
+    let Some(mut command) = to.parent().and_then(|folder| sandboxed(program, folder)) else { return false };
+    match change {
+        Change::Picture(format, size) => {
+            command.args(["-s", "format", if format == Format::Png { "png" } else { "jpeg" }]);
+            if let Some(size) = size {
+                command.args(["-Z", &size.to_string()]);
+            }
+            command.arg(from).arg("--out").arg(to);
+        }
+        Change::Sound => {
+            command.args(["-f", "m4af", "-d", "aac"]).arg(from).arg(to);
+        }
+    }
+    let output = tokio::time::timeout(Duration::from_secs(60), command.kill_on_drop(true).output()).await;
+    matches!(&output, Ok(Ok(output)) if output.status.success())
 }
 
 /// Removes the oldest converted files when there is more than `limit` bytes of them.
@@ -172,5 +215,27 @@ mod tests {
         trim(&dir, 20);
         assert!(!dir.join("a").exists() && dir.join("b").exists() && dir.join("c").exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_picture_is_converted_in_the_sandbox_and_leaves_nothing_behind() {
+        let dir = std::env::temp_dir().join(format!("petrel-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let picture = Path::new("/System/Library/CoreServices/DefaultDesktop.heic");
+        let made = dir.join("made.jpg");
+        convert(picture, &made, Change::Picture(Format::Jpeg, Some(64))).await.unwrap();
+        assert!(std::fs::read(&made).unwrap().starts_with(&[0xff, 0xd8]));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_converter_cannot_read_the_home_directory() {
+        let folder = std::env::temp_dir();
+        let home = std::env::var("HOME").unwrap();
+        let output = sandboxed("/bin/ls", &folder).unwrap().arg(home).output().await.unwrap();
+        assert!(!output.status.success());
     }
 }

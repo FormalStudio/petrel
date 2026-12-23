@@ -334,7 +334,8 @@ impl Reader<'_> {
                 _ => Attribute::Other,
             };
         }
-        let url = self.instance(value, b"NSURL").and_then(|values| values.iter().find_map(|value| self.text(value)));
+        let url =
+            self.instance(value, b"NSURL").and_then(|values| values.iter().take(8).find_map(|value| self.text(value)));
         url.map_or(Attribute::Other, Attribute::Text)
     }
 

@@ -23,6 +23,12 @@ pub fn run(app: &Arc<App>) -> Result<()> {
     let mut looked: Option<Instant> = None;
     let mut stamp = Vec::new();
     loop {
+        if !watcher.is_current() {
+            tracing::warn!("the file of the Messages database is another one");
+            watcher = Watcher::new(app.open_messages()?, &app.journal)?;
+            wake = Wake::new(&app.paths.messages());
+            version = None;
+        }
         let now = Instant::now();
         let current = watcher.version()?;
         let look = looked.is_none_or(|at| at.elapsed() >= LOOK);

@@ -197,7 +197,7 @@ async fn sends_are_checked_and_answered_once() {
     );
     let reply = json!({"id": "a", "text": "x", "reply_to": {"message": "M1"}});
     assert_eq!(server.refused("POST", &path, reply).await, ErrorCode::Unavailable);
-    // There is no osascript here, so nothing can have been sent.
+    // Tests send nothing.
     for _ in 0..2 {
         let answer = server.request("POST", &path).json(&json!({"id": "a", "text": "x"})).send().await.unwrap();
         let send: Send = answer.json().await.unwrap();
@@ -261,4 +261,49 @@ async fn a_webhook_cannot_reach_the_other_services_of_the_mac() {
         let body = serde_json::json!({"url": url, "events": []});
         assert_eq!(server.refused("POST", "/webhooks", body).await, ErrorCode::Invalid, "{url}");
     }
+}
+
+#[tokio::test]
+async fn a_slow_webhook_holds_up_no_other() {
+    let (mut places, mut arrivals) = (Vec::new(), Vec::new());
+    for pause in [3000, 0] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        places.push(listener.local_addr().unwrap().to_string());
+        let (seen, hooks) = tokio::sync::mpsc::unbounded_channel();
+        arrivals.push(hooks);
+        let handler = post(move |body: String| async move {
+            tokio::time::sleep(Duration::from_millis(pause)).await;
+            let _ = seen.send(body);
+        });
+        tokio::spawn(async move { axum::serve(listener, Router::new().route("/", handler)).await });
+    }
+    let server = Server::with_webhook_hosts(places.clone()).await;
+    for place in &places {
+        let body = serde_json::json!({"url": format!("http://{place}/"), "events": ["contacts"]});
+        assert!(server.request("POST", "/webhooks").json(&body).send().await.unwrap().status().is_success());
+    }
+    tokio::spawn(crate::webhooks::run(server.app.clone()));
+    for _ in 0..3 {
+        server.app.journal.publish(EventBody::Contacts).unwrap();
+    }
+    for _ in 0..3 {
+        tokio::time::timeout(Duration::from_secs(2), arrivals[1].recv()).await.unwrap().unwrap();
+    }
+    assert!(arrivals[0].try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_repeated_send_gets_its_answer_also_when_sending_is_off_by_now() {
+    let server = Server::new().await;
+    let message = NewMessage { id: "a".into(), text: Some("x".into()), ..NewMessage::default() };
+    server.app.journal.accept("a", &Order::Chat { chat: DM.into(), message: message.clone() }).unwrap();
+    server.app.journal.close("a").unwrap();
+    server.app.set_mute(Some("no permission".into()));
+    let answer = server.request("POST", &format!("/chats/{DM}/messages")).json(&message).send().await.unwrap();
+    assert_eq!(answer.status(), StatusCode::OK);
+    let send: Send = answer.json().await.unwrap();
+    assert!(matches!(send.state, SendState::Failed { reached: Reached::No, .. }));
+    let other = NewMessage { id: "b".into(), ..message };
+    let answer = server.request("POST", &format!("/chats/{DM}/messages")).json(&other).send().await.unwrap();
+    assert_eq!(answer.status(), StatusCode::NOT_IMPLEMENTED);
 }

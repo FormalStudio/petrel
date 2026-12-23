@@ -112,6 +112,9 @@ number it handled and reconnects with it: it gets every event after that, then l
 nothing missing in between. The journal keeps 20 000 events. A client that was away for longer, or
 that talks to a rebuilt journal (the `epoch` differs), is told to start over with `GET /v1/sync`.
 
+An event is on the disk, past its cache, before a client hears of it, so a power failure does not take back
+what a client already has. When chat.db is replaced by another one, the journal is rebuilt.
+
 ### Sending
 
 A send carries an id the client made up. Petrel writes it to the journal before it does anything
@@ -124,10 +127,11 @@ with it, so a repeated request never sends twice: it gets the state of the first
 | `sent` | Its row is in chat.db; the answer has the message |
 | `failed` | `reached` says `no` when it certainly was not sent, and `unknown` otherwise |
 
-Petrel never repeats a send by itself. A send whose row does not show up within a minute, a crash in
-between included, becomes `failed` with `reached: unknown`. A client whose request got no answer asks with
-`GET /v1/sends/{id}`, or ends it with `DELETE /v1/sends/{id}`: an id the server has not seen is then closed,
-so a request that is still on its way is not sent either.
+Petrel never repeats a send by itself. A send whose row does not show up within a minute after
+Messages was asked, a crash in between included, becomes `failed` with `reached: unknown`. A client whose
+request got no answer asks with `GET /v1/sends/{id}`, or ends it with `DELETE /v1/sends/{id}`: what is still
+`queued` is then not sent, and an id the server has not seen is closed, so a request that is still on its
+way is not sent either.
 
 ### The driver
 
@@ -232,7 +236,7 @@ them. It is opaque to clients.
 | `POST /v1/chats` | `{id, addresses, text}` |
 | `PUT /v1/uploads/{id}` | A file, to be named in a send |
 | `GET /v1/sends/{id}` | The state of a send |
-| `DELETE /v1/sends/{id}` | Closes the id, unless something was already sent under it |
+| `DELETE /v1/sends/{id}` | Closes the id, unless Messages was already asked to send it |
 | `POST /v1/messages/{message}/reaction` | `{kind, emoji, part, on}` |
 | `POST /v1/messages/{message}/edit` | `{part, text}` |
 | `POST /v1/messages/{message}/unsend` | `{part}` |
@@ -305,6 +309,9 @@ webhook_hosts = ["127.0.0.1:5678", "homeassistant.local:8123"]
 Everything of Petrel's is in `~/Library/Application Support/Petrel`: `config.toml`, `token`,
 `identity.pem`, `petrel.db`, uploads and converted files. Only the owner can read any of it. Uploads are
 deleted after a day.
+
+Pictures and sounds from others are converted by Apple's `sips` and `afconvert` in a sandbox: no network, and
+nothing of the home directory but the folder with the converted files.
 
 | Permission | For | Without it |
 | --- | --- | --- |

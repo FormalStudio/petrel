@@ -1,5 +1,6 @@
 //! Hands the queued messages to Messages, one after the other.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -7,7 +8,7 @@ use std::time::{Duration, SystemTime};
 use petrel_proto::NewMessage;
 
 use crate::app::{App, Result};
-use crate::config::private_folder;
+use crate::config::{OUTGOING, private_folder};
 use crate::driver::{Action, Refusal};
 use crate::journal::{Job, Order, not_sent, now};
 use crate::script::{self, Content, ScriptError, Target};
@@ -23,8 +24,11 @@ pub async fn run(app: Arc<App>) {
         }
         if cleaned.is_none_or(|at: tokio::time::Instant| at.elapsed() > Duration::from_secs(3600)) {
             cleaned = Some(tokio::time::Instant::now());
-            for folder in [app.paths.uploads(), app.paths.outgoing()] {
-                remove_old(&folder);
+            remove_old(&app.paths.uploads(), &HashSet::new());
+            // Whether Messages makes a copy of its own is up to Messages.
+            match app.read(|db| db.names_in(OUTGOING)).await {
+                Ok(used) => remove_old(&app.paths.outgoing(), &used),
+                Err(error) => tracing::warn!(%error, "files that were sent could not be cleaned up"),
             }
             if let Err(error) = app.journal.forget_old_sends() {
                 tracing::error!(%error, "old sends could not be removed");
@@ -40,8 +44,12 @@ async fn empty(app: &Arc<App>) -> Result<()> {
     while let Some(job) = app.journal.next_queued()? {
         // Its own row can only come after the ones there are now.
         let row = app.read(|db| db.last_row()).await?;
-        app.journal.hand_over(&job, row)?;
-        match hand(app, &job).await {
+        if !app.journal.hand_over(&job, row)? {
+            continue;
+        }
+        let handed = hand(app, &job).await;
+        app.journal.handed_over(&job)?;
+        match handed {
             Ok(()) => {}
             Err(Handing::Refused(reason)) => app.journal.finish(&job, not_sent(reason))?,
             // Its row may still come. The watcher looks for it, and gives up after a minute.
@@ -111,9 +119,12 @@ fn place(app: &App, upload: &str, id: &str, name: &str) -> anyhow::Result<PathBu
     Ok(file)
 }
 
-fn remove_old(folder: &Path) {
+fn remove_old(folder: &Path, used: &HashSet<String>) {
     let old = SystemTime::now() - FILES_KEPT;
     for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        if entry.file_name().to_str().is_none_or(|name| used.contains(name)) {
+            continue;
+        }
         let Ok(data) = entry.metadata() else { continue };
         if data.modified().is_ok_and(|modified| modified < old) {
             let path = entry.path();

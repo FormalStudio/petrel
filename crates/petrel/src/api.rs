@@ -285,14 +285,15 @@ async fn attachment(
     Query(query): Query<FileQuery>,
     request: Request,
 ) -> Result<Response> {
-    let (path, mime) = media::file(&app, guid, query.form, query.size).await?;
+    let media::Served { path, mime, whole } = media::file(&app, guid, query.form, query.size).await?;
     let mime = mime.parse().unwrap_or_else(|_| "application/octet-stream".parse().expect("it is a type"));
     let Ok(response) = ServeFile::new_with_mime(path, &mime).try_call(request).await else {
         return Err(Refusal::new(ErrorCode::NotFound, "the file is not on the Mac"));
     };
     let mut response = response.map(Body::new);
-    // The file of a guid stays the same.
-    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=31536000"));
+    // The file of a guid stays the same once it is there.
+    let keep = if whole { "private, max-age=31536000" } else { "no-store" };
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(keep));
     Ok(response)
 }
 
@@ -359,6 +360,15 @@ async fn upload(State(app): Shared, Path(id): Path<String>, body: Body) -> Resul
 }
 
 async fn send(State(app): Shared, Path(chat): Path<String>, Json(message): Json<NewMessage>) -> Result<Response> {
+    // A repeat gets the answer of the first one, whatever has changed since.
+    if app.journal.send(&message.id)?.is_none() {
+        can_send(&app, &chat, &message).await?;
+    }
+    let id = message.id.clone();
+    accept(&app, &id, Order::Chat { chat, message }).await
+}
+
+async fn can_send(app: &Arc<App>, chat: &str, message: &NewMessage) -> Result<()> {
     match (&message.text, &message.upload) {
         (Some(text), None) => {
             check_text(text)?;
@@ -372,16 +382,13 @@ async fn send(State(app): Shared, Path(chat): Path<String>, Json(message): Json<
             if !message.name.as_deref().is_some_and(is_file_name) {
                 return Err(invalid("the file has no name that can be used"));
             }
-            let known = app.journal.send(&message.id)?.is_some();
-            if !is_id(upload) || !known && !app.paths.uploads().join(upload).is_file() {
+            if !is_id(upload) || !app.paths.uploads().join(upload).is_file() {
                 return Err(missing("upload"));
             }
         }
         _ => return Err(invalid("a message has either text or an upload")),
     }
-    find_chat(&app, chat.clone()).await?;
-    let id = message.id.clone();
-    accept(&app, &id, Order::Chat { chat, message }).await
+    find_chat(app, chat.to_owned()).await.map(drop)
 }
 
 async fn new_chat(State(app): Shared, Json(new): Json<NewChat>) -> Result<Response> {
@@ -390,7 +397,9 @@ async fn new_chat(State(app): Shared, Json(new): Json<NewChat>) -> Result<Respon
     {
         return Err(invalid("addresses are phone numbers with their country (+34…) or email addresses"));
     }
-    app.need(if new.addresses.len() > 1 { Feature::GroupMembers } else { Feature::NewChat })?;
+    if app.journal.send(&new.id)?.is_none() {
+        app.need(if new.addresses.len() > 1 { Feature::GroupMembers } else { Feature::NewChat })?;
+    }
     accept(&app, &new.id, Order::New { addresses: new.addresses, text: new.text }).await
 }
 
@@ -485,7 +494,7 @@ where
     F: Fn(&ChatDb) -> rusqlite::Result<Option<T>> + Clone + std::marker::Send + 'static,
 {
     let trouble = match app.hands.perform(action).await {
-        Ok(()) => Refusal::new(ErrorCode::Failed, "Messages did not do it"),
+        Ok(()) => Refusal::new(ErrorCode::Failed, "Messages has not confirmed it, and may still do it"),
         Err(refusal) if refusal.acted => refusal,
         Err(refusal) => return Err(refusal),
     };

@@ -36,7 +36,8 @@ petrel serve
 ```
 
 macOS asks for the permissions Petrel needs: Full Disk Access to read messages, and Automation to send
-them. Then connect a client:
+them. [`packaging/studio.formal.petrel.plist`](packaging/studio.formal.petrel.plist)
+in `~/Library/LaunchAgents` starts Petrel when you log in, and again whenever it stops. Then connect a client:
 
 ```sh
 petrel pair
