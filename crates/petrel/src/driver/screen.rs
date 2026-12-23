@@ -1,5 +1,7 @@
 //! The window of Messages as it is at one moment, and how a message is told apart in it.
 
+use std::ops::Range;
+
 use petrel_proto::{ErrorCode, Message, Part};
 
 use super::Refusal;
@@ -195,6 +197,7 @@ pub struct Transcript<E> {
     pub element: E,
 }
 
+#[derive(Clone, PartialEq)]
 pub struct Bubble<E> {
     pub element: E,
     /// Absent when it shows something else than text.
@@ -202,6 +205,13 @@ pub struct Bubble<E> {
     is_link: bool,
     label: String,
     from_me: bool,
+}
+
+impl<E> Bubble<E> {
+    fn looks_like(&self, other: &Self) -> bool {
+        (&self.text, self.is_link, &self.label, self.from_me)
+            == (&other.text, other.is_link, &other.label, other.from_me)
+    }
 }
 
 impl<E: Element> Transcript<E> {
@@ -219,6 +229,10 @@ impl<E: Element> Transcript<E> {
             let frame = node.element.frame()?;
             let (before, after) = (frame.x - whole.x, whole.x + whole.width - frame.x - frame.width);
             let label = node.element.label()?;
+            // A small copy of what the message below it replies to.
+            if label.contains(", Reply Preview, ") {
+                continue;
+            }
             bubbles.push(Bubble {
                 element: node.element,
                 text,
@@ -249,15 +263,29 @@ enum Content {
 }
 
 /// What a bubble has to show to be a certain part of a message.
-#[derive(Clone, Debug)]
-pub struct Sought {
+#[derive(Clone, Debug, PartialEq)]
+struct Look {
     content: Content,
     from_me: bool,
     time: String,
 }
 
-impl Sought {
-    pub fn new(mac: &impl System, message: &Message, part: u32) -> Result<Self, Trouble> {
+/// A part of a message, and what stands around it: many look the same, as two photos of one minute do.
+#[derive(Clone, Debug)]
+pub struct Sought {
+    pub guid: String,
+    pub part: u32,
+    look: Look,
+    /// The nearest one first.
+    before: Vec<Look>,
+    after: Vec<Look>,
+    /// For what is no text: the nearest text, and how many bubbles further down it stands.
+    pub anchor: Option<(Box<Sought>, isize)>,
+}
+
+impl Look {
+    /// `None` when that part has no bubble.
+    fn new(mac: &impl System, message: &Message, part: u32) -> Option<Self> {
         let mut content = None;
         for candidate in &message.parts {
             match candidate {
@@ -271,23 +299,12 @@ impl Sought {
                     });
                 }
                 Part::Attachment { index, .. } if *index == part => content = Some(Content::Other),
-                Part::Unsent { index } if *index == part => {
-                    return refuse(ErrorCode::Invalid, "that part of the message was unsent");
-                }
                 _ => {}
             }
         }
         // An app's message, such as a poll, can have no parts.
-        let content = content.or((message.app.is_some() && part == 0).then_some(Content::Other));
-        let Some(content) = content else { return refuse(ErrorCode::NotFound, "the message has no such part") };
-        Ok(Self { content, from_me: message.from_me, time: mac.time_of_day(message.date) })
-    }
-
-    pub fn text(&self) -> Option<&str> {
-        match &self.content {
-            Content::Text(text) => Some(text),
-            _ => None,
-        }
+        let content = content.or((message.app.is_some() && part == 0).then_some(Content::Other))?;
+        Some(Self { content, from_me: message.from_me, time: mac.time_of_day(message.date) })
     }
 
     fn matches<E>(&self, bubble: &Bubble<E>) -> bool {
@@ -299,15 +316,219 @@ impl Sought {
         };
         shown && self.from_me == bubble.from_me && ends_with_time(&bubble.label, &self.time)
     }
+}
 
-    /// The one bubble that shows it. `None` when there are none or more.
-    pub fn find<E: Element>(&self, transcript: &Transcript<E>) -> Read<Option<E>> {
-        let mut found = transcript.bubbles()?.into_iter().filter(|bubble| self.matches(bubble));
-        Ok(match (found.next(), found.next()) {
-            (Some(bubble), None) => Some(bubble.element),
+/// Fewer than the messages that are read on either side.
+const ALIKE: usize = 20;
+
+impl Sought {
+    /// `near` is the conversation around the message, oldest first, and can hold others as well.
+    /// `keep` is the anchor to count from, if one was chosen before.
+    pub fn new(
+        mac: &impl System,
+        message: &Message,
+        part: u32,
+        near: &[Message],
+        keep: Option<&Self>,
+    ) -> Result<Self, Trouble> {
+        if message.parts.iter().any(|candidate| matches!(candidate, Part::Unsent { index } if *index == part)) {
+            return refuse(ErrorCode::Invalid, "that part of the message was unsent");
+        }
+        let Some(look) = Look::new(mac, message, part) else {
+            return refuse(ErrorCode::NotFound, "the message has no such part");
+        };
+        let is_known = near.iter().any(|near| near.guid == message.guid);
+        let near = if is_known { near } else { std::slice::from_ref(message) };
+        let mut row = Vec::new();
+        for near in near.iter().filter(|near| near.chat == message.chat && near.sticker_on.is_none()) {
+            let mut parts: Vec<u32> = near.parts.iter().map(part_index).collect();
+            parts.dedup();
+            if parts.is_empty() {
+                parts.push(0);
+            }
+            let look = |part| Some((near.guid.as_str(), part, Look::new(mac, near, part)?));
+            row.extend(parts.into_iter().filter_map(look));
+        }
+        let at = |place: usize| {
+            let looks =
+                |row: &[(&str, u32, Look)]| -> Vec<Look> { row.iter().map(|(.., look)| look.clone()).collect() };
+            let (guid, part, look) = &row[place];
+            let (mut before, after) = (looks(&row[..place]), looks(&row[place + 1..]));
+            before.reverse();
+            Self { guid: (*guid).to_owned(), part: *part, look: look.clone(), before, after, anchor: None }
+        };
+        let place = row.iter().position(|(guid, index, _)| *guid == message.guid && *index == part);
+        let Some(place) = place else {
+            return Ok(Self { guid: message.guid.clone(), part, look, before: vec![], after: vec![], anchor: None });
+        };
+        let mut sought = at(place);
+        if sought.text().is_none() {
+            let mut texts = (0..row.len()).filter(|other| matches!(row[*other].2.content, Content::Text(_)));
+            let anchor = match keep {
+                Some(keep) => texts.find(|text| (row[*text].0, row[*text].1) == (&keep.guid, keep.part)),
+                None => texts.min_by_key(|other| other.abs_diff(place)),
+            };
+            sought.anchor = anchor.map(|anchor| (Box::new(at(anchor)), anchor as isize - place as isize));
+        }
+        Ok(sought)
+    }
+
+    pub fn text(&self) -> Option<&str> {
+        match &self.look.content {
+            Content::Text(text) => Some(text),
             _ => None,
+        }
+    }
+
+    /// The bubble that shows it. Of more than one it is the one with the most of its surroundings, and
+    /// `None` when two have as much.
+    pub fn find<E: Element>(&self, transcript: &Transcript<E>) -> Read<Option<E>> {
+        let bubbles = transcript.bubbles()?;
+        let surroundings = |place: usize| {
+            let above = bubbles[..place].iter().rev().zip(&self.before);
+            let below = bubbles[place + 1..].iter().zip(&self.after);
+            above.take_while(|(bubble, look)| look.matches(bubble)).count()
+                + below.take_while(|(bubble, look)| look.matches(bubble)).count()
+        };
+        let mut found: Vec<(usize, usize)> = (0..bubbles.len())
+            .filter(|place| self.look.matches(&bubbles[*place]))
+            .map(|place| (surroundings(place), place))
+            .collect();
+        found.sort_unstable();
+        Ok(match found.as_slice() {
+            [.., (second, _), (most, _)] if second == most => None,
+            found => found.last().map(|(_, place)| bubbles[*place].element.clone()),
         })
     }
+
+    /// How far down its anchor is, and what has to be right above and below it. `None` when so many look
+    /// the same that the end of them is not known.
+    fn around(&self) -> Option<(isize, &[Look], &[Look])> {
+        let (_, distance) = self.anchor.as_ref()?;
+        let run = |looks: &[Look]| looks.iter().take_while(|look| **look == self.look).count() + 1;
+        let (above, below) = (run(&self.before), run(&self.after));
+        if above.max(below) > ALIKE {
+            return None;
+        }
+        let between = distance.unsigned_abs();
+        let (above, below) = if *distance < 0 { (between, below) } else { (above, between) };
+        let first = |looks: &'_ Vec<Look>, count: usize| count.min(looks.len());
+        Some((*distance, &self.before[..first(&self.before, above)], &self.after[..first(&self.after, below)]))
+    }
+
+    /// The bubble that shows it, counted from the one of its anchor. Everything up to the anchor has to be
+    /// right, and on the other side everything up to the first that looks different: an album can be a
+    /// single bubble, and then the count is off.
+    pub fn find_beside<E: Element>(&self, strip: &Strip<E>, shown: &[Bubble<E>]) -> Place<E> {
+        let (Some((distance, before, after)), [first, .., last]) = (self.around(), shown) else {
+            return Place::Nowhere;
+        };
+        let (up, down) = (Place::Further(first.element.clone()), Place::Further(last.element.clone()));
+        let Some(place) = strip.anchor.checked_add_signed(-distance) else { return up };
+        let Some(bubble) = strip.bubbles.get(place) else { return down };
+        if !self.look.matches(bubble) {
+            return Place::Nowhere;
+        }
+        let mut above = strip.bubbles[..place].iter().rev();
+        let mut below = strip.bubbles[place + 1..].iter();
+        for (bubbles, looks, further) in [
+            (&mut above as &mut dyn Iterator<Item = &Bubble<E>>, before, up.clone()),
+            (&mut below, after, down.clone()),
+        ] {
+            for look in looks {
+                match bubbles.next() {
+                    Some(bubble) if look.matches(bubble) => {}
+                    Some(_) => return Place::Nowhere,
+                    None => return further,
+                }
+            }
+            // Past the end of what the database has, any of them can be the wrong one.
+            if looks.iter().all(|look| *look == self.look) && bubbles.next().is_some() {
+                return Place::Nowhere;
+            }
+        }
+        if strip.shown.contains(&place) {
+            Place::Here(bubble.element.clone())
+        } else if place < strip.shown.start {
+            up
+        } else {
+            down
+        }
+    }
+}
+
+#[derive(Clone)]
+pub enum Place<E> {
+    Here(E),
+    /// It takes more of the conversation to tell, past this bubble.
+    Further(E),
+    Nowhere,
+}
+
+/// The part of a conversation that was in the window so far. The window holds only what is near the view.
+pub struct Strip<E> {
+    bubbles: Vec<Bubble<E>>,
+    /// Which of them the window holds now. The elements of the others can be in use for these.
+    shown: Range<usize>,
+    anchor: usize,
+}
+
+impl<E: Element> Strip<E> {
+    pub fn new(shown: &[Bubble<E>], anchor: &E) -> Option<Self> {
+        Some(Self {
+            anchor: shown.iter().position(|bubble| bubble.element == *anchor)?,
+            bubbles: shown.to_vec(),
+            shown: 0..shown.len(),
+        })
+    }
+
+    /// Adds what the window holds now, unless it is not certain where that belongs: the list uses the
+    /// elements of bubbles that went out of view again, and swaps those of bubbles that look the same.
+    pub fn take(&mut self, shown: &[Bubble<E>], sought: &Sought) -> bool {
+        let held = &self.bubbles[self.shown.clone()];
+        let place_of = |element: &E| held.iter().position(|bubble| bubble.element == *element);
+        // A text there is only one of says where the others are. Without one, the elements have to.
+        let is_only = |text: &Bubble<E>| {
+            let count = |bubbles: &[Bubble<E>]| bubbles.iter().filter(|bubble| bubble.looks_like(text)).count();
+            let known = [&sought.look].into_iter().chain(&sought.before).chain(&sought.after);
+            text.text.as_ref().is_some_and(|text| !text.is_empty())
+                && known.filter(|look| look.matches(text)).count() == 1
+                && count(&self.bubbles) == 1
+                && count(shown) == 1
+        };
+        let places =
+            || shown.iter().enumerate().filter_map(|(at, bubble)| Some((at, bubble, place_of(&bubble.element)?)));
+        let landmark = places().find(|(_, bubble, place)| held[*place] == **bubble && is_only(bubble));
+        let Some((at, _, place)) = landmark.or_else(|| places().next()) else { return false };
+        let place = self.shown.start + place;
+        let shift = place as isize - at as isize;
+        let mut kept = 0;
+        for (at, bubble) in shown.iter().enumerate() {
+            let before = at.checked_add_signed(shift).and_then(|place| self.bubbles.get(place));
+            if before == Some(bubble) {
+                kept += 1;
+            } else if before.is_some_and(|before| !before.looks_like(bubble))
+                || landmark.is_none() && place_of(&bubble.element).is_some()
+            {
+                return false;
+            }
+        }
+        // A single one can be in use for another that looks the same.
+        if landmark.is_none() && kept < 2 {
+            return false;
+        }
+        let (above, start) = (at.saturating_sub(place), place.saturating_sub(at));
+        let end = self.bubbles.len().min(start + shown.len() - above);
+        self.bubbles.splice(start..end, shown.iter().cloned());
+        self.shown = start..start + shown.len();
+        self.anchor += above;
+        true
+    }
+}
+
+pub fn part_index(part: &Part) -> u32 {
+    let (Part::Text { index, .. } | Part::Attachment { index, .. } | Part::Unsent { index }) = part;
+    *index
 }
 
 pub fn normalized(text: &str) -> String {

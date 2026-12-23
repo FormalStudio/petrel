@@ -58,6 +58,9 @@ pub fn on_console() -> bool {
 pub struct AccessibilityElement {
     element: CFRetained<AXUIElement>,
     clock: Clock,
+    /// Another process can draw a part of the window, such as the poster of a contact. The permission to
+    /// control Messages does not hold for that part, which then counts as empty. The app itself never does.
+    is_app: bool,
 }
 
 impl PartialEq for AccessibilityElement {
@@ -80,6 +83,7 @@ impl AccessibilityElement {
         match error {
             AXError::Success => Ok(value),
             AXError::NoValue | AXError::AttributeUnsupported => Ok(None),
+            AXError::APIDisabled if !self.is_app => Ok(None),
             _ => Err(Unreadable),
         }
     }
@@ -97,7 +101,7 @@ impl Element for AccessibilityElement {
 
     fn elements(&self, attribute: &str) -> Read<Vec<Self>> {
         let Some(value) = self.read(attribute)? else { return Ok(vec![]) };
-        let wrapped = |element| Self { element, clock: self.clock.clone() };
+        let wrapped = |element| Self { element, clock: self.clock.clone(), is_app: false };
         Ok(match value.downcast::<AXUIElement>() {
             Ok(element) => vec![wrapped(element)],
             Err(value) => list::<AXUIElement>(&value).into_iter().map(wrapped).collect(),
@@ -130,6 +134,7 @@ impl Element for AccessibilityElement {
                 Ok(list::<CFString>(&names).iter().map(|name| name.to_string()).collect())
             }
             (AXError::Success | AXError::NoValue | AXError::ActionUnsupported, _) => Ok(vec![]),
+            (AXError::APIDisabled, _) if !self.is_app => Ok(vec![]),
             _ => Err(Unreadable),
         }
     }
@@ -268,7 +273,8 @@ impl System for ThisMac {
     fn messages(&self) -> Option<AccessibilityElement> {
         let pid = autoreleasepool(|_| messages_pid())?;
         // SAFETY: no pointers are passed.
-        Some(AccessibilityElement { element: unsafe { AXUIElement::new_application(pid) }, clock: self.clock.clone() })
+        let element = unsafe { AXUIElement::new_application(pid) };
+        Some(AccessibilityElement { element, clock: self.clock.clone(), is_app: true })
     }
 
     fn preference(&self, key: &str) -> Result<Option<String>, NoDiskAccess> {

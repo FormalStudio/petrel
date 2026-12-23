@@ -66,12 +66,13 @@ fn main() -> Result<()> {
     if steps.is_empty() {
         steps = STEPS.map(str::to_owned).to_vec();
     }
-    let db = ChatDb::open(&home.join("Library/Messages/chat.db"), &home)?;
+    let messages = home.join("Library/Messages/chat.db");
+    let db = ChatDb::open(&messages, &home)?;
     let in_group = steps.first().is_none_or(|step| step != "own-chat");
     if !in_group {
         steps.remove(0);
     }
-    let mut check = Check { driver: Box::new(driver::open()), db, own, in_group };
+    let mut check = Check { driver: Box::new(driver::open(Box::new(chatdb::near(messages, home)))), db, own, in_group };
     for state in check.driver.features() {
         println!("{:?}: {}", state.feature, state.reason.as_deref().unwrap_or("available"));
     }

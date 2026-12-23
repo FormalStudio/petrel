@@ -21,6 +21,8 @@ mod typedstream;
 
 /// 2001-01-01, which the dates in the database count from.
 const APPLE_EPOCH: Millis = 978_307_200_000;
+/// More messages than there are in the window on either side.
+const NEAR: u32 = 30;
 /// The most messages one page holds.
 pub const PAGE: u32 = 500;
 
@@ -148,6 +150,11 @@ struct Raw {
     balloon: Option<String>,
     payload: Option<Vec<u8>>,
     parts: u32,
+}
+
+/// For who looks now and then, and wants what the database has at that moment.
+pub fn near(messages: PathBuf, home: PathBuf) -> impl Fn(&Message) -> Option<Vec<Message>> + Clone {
+    move |message| ChatDb::open(&messages, &home).ok()?.snapshot(|db| db.near(message)).ok()
 }
 
 impl ChatDb {
@@ -580,6 +587,15 @@ impl ChatDb {
         messages.truncate(limit as usize);
         messages.reverse();
         Ok(Page { messages, more })
+    }
+
+    /// The conversation around a message, itself included, oldest first.
+    pub fn near(&self, message: &Message) -> Result<Vec<Message>> {
+        let mut near = self.after(&message.chat, message.position(), NEAR)?.messages;
+        near.push(message.clone());
+        near.extend(self.before(&message.chat, Some(message.position()), NEAR)?.messages);
+        near.reverse();
+        Ok(near)
     }
 
     /// Newest first. The text is compared without regard to case, in the rich copy where there is no plain one.

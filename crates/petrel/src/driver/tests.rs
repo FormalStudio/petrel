@@ -1,10 +1,12 @@
-use std::cell::RefMut;
+use std::cell::{Cell, RefCell, RefMut};
+use std::rc::Rc;
 use std::time::Duration;
 
 use petrel_proto::{Chat, ErrorCode, Message, Part, ReactionKind, Run};
 
-use super::fake::{Conversation, FakeMac, Line, MenuOf, Picker, Sheet, State, line};
+use super::fake::{Conversation, FakeMac, Id, Line, MenuOf, Picker, Sheet, State, line};
 use super::messages::Messages;
+use super::screen::{Sought, Strip, Transcript};
 use super::system::{Key, System};
 use super::{Action, Driver, FEATURES, Refusal};
 
@@ -16,6 +18,7 @@ const TEN: i64 = 36_000_000;
 struct Desk {
     mac: FakeMac,
     driver: Messages<FakeMac>,
+    near: Rc<RefCell<Vec<Message>>>,
 }
 
 fn desk() -> Desk {
@@ -34,7 +37,9 @@ fn desk() -> Desk {
             ..one(GROUP, "Trip", vec![line("G1", "where to?", "10:00", false)])
         },
     ]);
-    Desk { driver: Messages::new(mac.clone()), mac }
+    let near = Rc::<RefCell<Vec<Message>>>::default();
+    let now = near.clone();
+    Desk { driver: Messages::new(mac.clone(), Box::new(move |_| Some(now.borrow().clone()))), mac, near }
 }
 
 impl Desk {
@@ -179,6 +184,249 @@ fn chooses_the_skin_tone_that_was_asked_for() {
     // The list shows the first one it has, whatever tone that is.
     desk.refuses(&react(ReactionKind::Emoji, Some("👋🏽"), true), ErrorCode::Failed);
     assert_eq!(desk.does(&react(ReactionKind::Emoji, Some("👋"), true)), ["emoji 👋"]);
+}
+
+fn photo(guid: &str, minute: i64, from_me: bool) -> Message {
+    let attachment = petrel_proto::Attachment::default();
+    let parts = vec![Part::Attachment { index: 0, attachment }];
+    Message { parts, ..message(ANA, guid, "", minute, from_me) }
+}
+
+/// Replies to a message of a conversation with Ana.
+fn replies_to(place: usize, conversation: &[Message]) -> (Desk, Action) {
+    let desk = desk();
+    let lines = conversation.iter().map(|message| {
+        let time = format!("10:{:02}", (message.date - TEN) / 60_000);
+        line(&message.guid, &message.text(), &time, message.from_me)
+    });
+    let lines = lines.collect();
+    desk.state().chats.iter_mut().find(|chat| chat.guid == ANA).unwrap().lines = lines;
+    let reply = Action::Reply { message: conversation[place].clone(), part: 0, text: "hi".into() };
+    desk.near.replace(conversation.to_vec());
+    (desk, reply)
+}
+
+#[test]
+fn finds_a_photo_by_what_stands_around_it() {
+    let said = |guid, text, from_me| message(ANA, guid, text, 2, from_me);
+    let conversation = [
+        photo("P1", 2, false),
+        said("T1", "yeah", true),
+        said("T2", "ok", true),
+        photo("P2", 2, false),
+        photo("P3", 2, false),
+        said("T3", "ok", true),
+        said("T4", "hop on", false),
+    ];
+    for place in 0..conversation.len() {
+        let (mut desk, reply) = replies_to(place, &conversation);
+        let guid = &conversation[place].guid;
+        assert_eq!(desk.does(&reply), [format!("send hi to {ANA} under {guid}")]);
+    }
+}
+
+#[test]
+fn does_not_take_the_same_photo_in_another_chat() {
+    for millis in [700, 6000] {
+        let conversation = [photo("P1", 0, false), message(ANA, "T1", "merry christmas", 0, false)];
+        let (mut desk, reply) = replies_to(0, &conversation);
+        {
+            let mut state = desk.state();
+            state.view_takes = Duration::from_millis(millis);
+            let home = state.chats.iter_mut().find(|chat| chat.guid == HOME).unwrap();
+            home.lines = vec![line("H1", "", "10:00", false), line("H2", "merry christmas", "10:00", false)];
+        }
+        let done = desk.perform(&reply);
+        assert!(!desk.done().iter().any(|entry| entry.contains(HOME)), "{millis}: {:?}", desk.done());
+        assert_eq!(done.is_ok(), millis == 700, "{done:?}");
+    }
+}
+
+#[test]
+fn does_not_count_on_past_an_album() {
+    let said = |guid, text| message(ANA, guid, text, 2, false);
+    let conversation = [
+        said("T1", "hi"),
+        photo("P1", 2, false),
+        photo("P2", 2, false),
+        photo("P3", 2, false),
+        photo("P4", 2, false),
+        said("T2", "nice"),
+    ];
+    for place in 1..5 {
+        let (mut desk, reply) = replies_to(place, &conversation);
+        // It shows the first three as one.
+        desk.state().chats.iter_mut().find(|chat| chat.guid == ANA).unwrap().lines.drain(2..4);
+        desk.refuses(&reply, ErrorCode::Ambiguous);
+    }
+}
+
+#[test]
+fn does_not_count_on_past_an_album_at_the_end() {
+    let text = message(ANA, "T1", "hi", 2, false);
+    let photos = ["P1", "P2", "P3", "P4"].map(|guid| photo(guid, 2, false));
+    let below = [std::slice::from_ref(&text), &photos].concat();
+    let above = [&photos[..], &[text]].concat();
+    for (conversation, first) in [(below, 1), (above, 0)] {
+        // It shows the first three as one, or all of them.
+        for album in [first + 1..first + 3, first + 1..first + 4] {
+            for place in first..first + 4 {
+                let (mut desk, reply) = replies_to(place, &conversation);
+                desk.state().chats[1].lines.drain(album.clone());
+                desk.refuses(&reply, ErrorCode::Ambiguous);
+            }
+        }
+    }
+}
+
+#[test]
+fn scrolls_to_photos_the_window_does_not_hold_yet() {
+    let text = |guid, text| message(ANA, guid, text, 2, false);
+    let photos = ["P1", "P2", "P3", "P4", "P5", "P6"].map(|guid| photo(guid, 2, false));
+    let start = [text("T0", "one"), text("T1", "two")];
+    for conversation in [[&start[..], &photos].concat(), [&photos[..], &start].concat()] {
+        for (place, message) in conversation.iter().enumerate() {
+            let (mut desk, reply) = replies_to(place, &conversation);
+            desk.state().holds = Some(2);
+            assert_eq!(desk.does(&reply), [format!("send hi to {ANA} under {}", message.guid)]);
+        }
+    }
+}
+
+#[test]
+fn does_not_count_a_photo_that_came_in_for_the_one_that_was_there() {
+    let text = message(ANA, "T1", "hi", 2, false);
+    let photos = ["P1", "P2", "P3"].map(|guid| photo(guid, 2, false));
+    let conversation = [std::slice::from_ref(&text), &photos].concat();
+    // The first two are an album, and the third gets into the database after the first look.
+    let (mut desk, reply) = replies_to(2, &conversation);
+    desk.state().chats[1].lines.remove(1);
+    let looked = Cell::new(false);
+    let near = move |_: &Message| Some(conversation[..if looked.replace(true) { 4 } else { 3 }].to_vec());
+    desk.driver = Messages::new(desk.mac.clone(), Box::new(near));
+    desk.refuses(&reply, ErrorCode::Ambiguous);
+}
+
+#[test]
+fn does_not_choose_when_the_window_has_a_photo_the_database_lacks() {
+    let text = message(ANA, "T1", "hi", 2, false);
+    let [first, second] = ["P1", "P2"].map(|guid| photo(guid, 2, false));
+    let apart = [false, true];
+    for ((conversation, place), apart) in [
+        (vec![text.clone(), first.clone()], 1),
+        (vec![first.clone(), text.clone()], 0),
+        (vec![text.clone(), first.clone(), second.clone()], 2),
+    ]
+    .into_iter()
+    .flat_map(|case| apart.map(|apart| (case.clone(), apart)))
+    {
+        let (mut desk, reply) = replies_to(place, &conversation);
+        let extra = Line { guid: "Q".into(), ..desk.state().chats[1].lines[place].clone() };
+        for at in [place, place + 1] {
+            let mut lines = desk.state().chats[1].lines.clone();
+            lines.insert(at, extra.clone());
+            if apart {
+                lines.insert(place + 1, line("S", "from elsewhere", "10:02", false));
+            }
+            let before = std::mem::replace(&mut desk.state().chats[1].lines, lines);
+            desk.refuses(&reply, ErrorCode::Ambiguous);
+            desk.state().chats[1].lines = before;
+        }
+    }
+}
+
+#[test]
+fn does_not_count_from_an_anchor_that_became_another() {
+    let ok = |guid| message(ANA, guid, "ok", 2, false);
+    let conversation = [ok("T1"), photo("P1", 2, false), ok("T2"), photo("P2", 2, false), ok("T3")];
+    for swapped in [["T1", "T2"], ["T2", "T3"], ["P1", "P2"]] {
+        for (place, guid) in [(1, "P1"), (3, "P2")] {
+            let (mut desk, reply) = replies_to(place, &conversation);
+            desk.state().after_scroll = Some(Box::new(move |state| state.swapped = Some(swapped)));
+            assert_eq!(desk.does(&reply), [format!("send hi to {ANA} under {guid}")]);
+        }
+    }
+}
+
+#[test]
+fn does_not_count_from_a_new_text_like_the_one_it_went_to() {
+    let ok = |guid| message(ANA, guid, "ok", 2, false);
+    let photo = |guid| photo(guid, 2, false);
+    let conversation = [ok("T0"), photo("Pa"), photo("Pb"), ok("T1"), photo("P1"), photo("P2"), ok("T3")];
+    for looks in 1..6 {
+        let (mut desk, reply) = replies_to(5, &conversation);
+        // The database has the last one before the window does.
+        let late = desk.state().chats[1].lines.pop().unwrap();
+        desk.state().after(Duration::from_millis(2500), move |state| state.chats[1].lines.push(late));
+        let (seen, conversation) = (Cell::new(0), conversation.clone());
+        let near = move |_: &Message| {
+            seen.set(seen.get() + 1);
+            Some(conversation[..if seen.get() > looks { 7 } else { 6 }].to_vec())
+        };
+        desk.driver = Messages::new(desk.mac.clone(), Box::new(near));
+        if desk.perform(&reply).is_ok() {
+            assert_eq!(desk.done(), [format!("send hi to {ANA} under P2")]);
+        } else {
+            assert_eq!(desk.done(), Vec::<String>::new());
+        }
+    }
+}
+
+#[test]
+fn scrolls_up_in_a_long_thread() {
+    let mut desk = desk();
+    desk.state().thread_end = Some("A2".into());
+    assert_eq!(desk.does(&reply()), [format!("send hi to {ANA} under A1")]);
+}
+
+#[test]
+fn notices_elements_that_became_those_of_other_bubbles() {
+    let names = ["T1", "P1", "P2", "P3", "P4"];
+    let lines = names.map(|name| line(name, if name == "T1" { "hi" } else { "" }, "10:00", false));
+    let mac = FakeMac::new(vec![Conversation { guid: ANA.into(), lines: lines.into(), ..Conversation::default() }]);
+    let all = Transcript { element: mac.element(Id::Transcript) }.bubbles().unwrap();
+    let shown = |places: &[usize]| places.iter().map(|place| all[*place].clone()).collect::<Vec<_>>();
+    let anchor = mac.element(Id::Bubble("T1".into()));
+    let conversation = [message(ANA, "T1", "hi", 0, false), photo("P1", 0, false)];
+    let sought = Sought::new(&mac, &conversation[1], 0, &conversation, None).unwrap();
+    let strip = || Strip::new(&shown(&[0, 1, 2]), &anchor).unwrap();
+    assert!(strip().take(&shown(&[1, 2, 3]), &sought));
+    // The text did not move, so the photos were swapped.
+    assert!(strip().take(&shown(&[0, 2, 1]), &sought));
+    assert!(!strip().take(&shown(&[2, 1]), &sought));
+    assert!(!strip().take(&shown(&[2, 3, 4]), &sought));
+    assert!(!strip().take(&shown(&[3, 4]), &sought));
+    // One of two texts that look the same says nothing.
+    let twice = [&conversation[..], &[message(ANA, "T2", "hi", 0, false)]].concat();
+    let twice = Sought::new(&mac, &twice[1], 0, &twice, None).unwrap();
+    assert!(!strip().take(&shown(&[0, 2, 1]), &twice));
+    let mut strip = strip();
+    // One that went out of view comes back with another element.
+    assert!(strip.take(&shown(&[1, 2, 3]), &sought) && strip.take(&shown(&[4, 2, 3]), &sought));
+}
+
+#[test]
+fn replies_to_a_photo_while_its_chat_shows_typing() {
+    let text = |guid, text| message(ANA, guid, text, 2, false);
+    let conversation = [text("T0", "old"), text("T1", "hi"), photo("P1", 2, false), photo("P2", 2, false)];
+    let (mut desk, reply) = replies_to(3, &conversation);
+    let last_message = Some(Box::new(conversation[3].clone()));
+    let typing = Action::Typing { chat: Chat { last_message, ..chat(ANA) }, typing: true };
+    assert_eq!(desk.perform(&typing), Ok(()));
+    assert_eq!(desk.perform(&reply), Ok(()));
+    assert_eq!(desk.done().last(), Some(&format!("send hi to {ANA} under P2")));
+}
+
+#[test]
+fn does_not_guess_which_photo_it_is() {
+    let photos = [photo("P1", 2, false), photo("P2", 2, false), photo("P3", 2, false)];
+    let (mut desk, reply) = replies_to(1, &photos);
+    // The window lacks the one that was asked for, or shows no other message.
+    desk.state().chats.iter_mut().find(|chat| chat.guid == ANA).unwrap().lines.remove(0);
+    desk.refuses(&reply, ErrorCode::Ambiguous);
+    let (mut desk, reply) = replies_to(0, &photos[..1]);
+    desk.near.take();
+    desk.refuses(&reply, ErrorCode::Ambiguous);
 }
 
 #[test]
@@ -517,7 +765,7 @@ fn says_which_features_work_and_why_others_do_not() {
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn says_that_it_needs_a_mac() {
-    let mut driver = super::open();
+    let mut driver = super::open(Box::new(|_| None));
     assert!(driver.features().iter().all(|state| !state.available && state.reason.is_some()));
     assert_eq!(driver.perform(&love()).unwrap_err().code, ErrorCode::Unavailable);
 }

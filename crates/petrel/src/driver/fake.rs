@@ -11,6 +11,7 @@ use super::system::{Element, Key, NoDiskAccess, Read, Rect, System, Unreadable};
 #[derive(Clone, Debug)]
 pub struct Line {
     pub guid: String,
+    /// Empty for a photo.
     pub text: String,
     pub time: String,
     pub from_me: bool,
@@ -111,6 +112,14 @@ pub struct State {
     pub menu_lasts: Option<usize>,
     /// Counts what was opened, by whomever: no two menus or sheets are the same.
     pub opened: u32,
+    /// How many bubbles the window holds on each side of the one in view, when that is not all of them.
+    pub holds: Option<usize>,
+    pub in_view: String,
+    /// Two bubbles that have each other's element.
+    pub swapped: Option<[&'static str; 2]>,
+    pub after_scroll: Hook,
+    /// The bubble a thread opens at, when it does not show the message it is about at first.
+    pub thread_end: Option<String>,
     pub missing: HashSet<String>,
     pub after_menu: Hook,
     pub after_write: Hook,
@@ -160,6 +169,15 @@ impl State {
         }
     }
 
+    /// The message in the element that is named after one, and the other way round.
+    fn behind(&self, guid: &str) -> String {
+        match self.swapped {
+            Some([one, other]) if guid == one => other.into(),
+            Some([one, other]) if guid == other => one.into(),
+            _ => guid.into(),
+        }
+    }
+
     fn line(&self, guid: &str) -> Option<&Line> {
         self.chats.iter().flat_map(|chat| &chat.lines).find(|line| line.guid == guid)
     }
@@ -182,6 +200,7 @@ impl State {
 
     fn mark(&mut self, message: String) {
         self.marked = Some(message.clone());
+        self.in_view = message.clone();
         self.after(Duration::from_secs(2), move |state| {
             if state.marked.as_ref() == Some(&message) {
                 state.marked = None;
@@ -211,6 +230,10 @@ impl State {
             return;
         }
         let message = value.split_once('/').map(|(_, guid)| guid.to_owned());
+        // One to a photo does nothing.
+        if message.as_ref().is_some_and(|guid| self.line(guid).is_some_and(|line| line.text.is_empty())) {
+            return;
+        }
         let found = self.chats.iter().find(|chat| match &message {
             Some(guid) => chat.lines.iter().any(|line| line.guid == *guid),
             None => chat.guid.ends_with(&format!(";{value}")),
@@ -388,13 +411,22 @@ impl FakeElement {
             Id::Transcript if state.addressing.is_some() => vec![],
             Id::Transcript => {
                 let thread = state.thread.clone();
-                let shown = |line: &&Line| thread.as_ref().is_none_or(|guid| *guid == line.guid);
-                let bubbles: Vec<Id> =
-                    state.chat().lines.iter().filter(shown).map(|line| Id::Bubble(line.guid.clone())).collect();
+                let top = state.thread_end.clone().or(thread.clone());
+                let shown = |line: &&Line| thread.is_none() || top.as_ref() == Some(&line.guid);
+                let (holds, in_view) = (state.holds.unwrap_or(usize::MAX), state.in_view.clone());
+                let lines = &state.chat().lines;
+                let middle = lines.iter().position(|line| line.guid == in_view).unwrap_or(lines.len() - 1);
+                let near = lines.iter().enumerate().filter(|(place, _)| place.abs_diff(middle) <= holds);
+                let near = near.map(|(_, line)| line).filter(shown);
+                let guids: Vec<String> = near.map(|line| line.guid.clone()).collect();
+                let bubbles = guids.iter().map(|guid| Id::Bubble(state.behind(guid)));
                 thread.iter().map(|_| Id::Dismiss).chain(bubbles).collect()
             }
-            Id::Bubble(guid) if state.editing.as_ref().is_some_and(|(edited, _)| edited == guid) => vec![Id::Editor],
-            Id::Bubble(guid) => vec![Id::Text(guid.clone())],
+            Id::Bubble(guid) if state.editing.as_ref().is_some_and(|(edited, _)| *edited == state.behind(guid)) => {
+                vec![Id::Editor]
+            }
+            Id::Bubble(guid) if state.line(&state.behind(guid)).is_some_and(|line| line.text.is_empty()) => vec![],
+            Id::Bubble(guid) => vec![Id::Text(state.behind(guid))],
             Id::Menu(_) if state.menu.is_none() => vec![],
             Id::Menu(_) => {
                 let items = state.items().into_iter().map(Id::Item).collect();
@@ -485,7 +517,7 @@ impl Element for FakeElement {
             ("AXDescription", Id::Found(emoji)) => emoji.clone(),
             ("AXDescription", Id::Results) => "Search Results".into(),
             ("AXDescription", Id::Bubble(guid)) => {
-                let line = state.line(guid).ok_or(Unreadable)?;
+                let line = state.line(&state.behind(guid)).ok_or(Unreadable)?;
                 format!("{}, {}, {}", if line.from_me { "Your iMessage" } else { "Ana" }, line.text, line.time)
             }
             ("AXPlaceholderValue", Id::Field(_)) => "iMessage".into(),
@@ -513,7 +545,10 @@ impl Element for FakeElement {
         let mut state = self.read()?;
         Ok(match (attribute, &self.id) {
             ("AXFrontmost", Id::App) => Some(state.in_front),
-            ("AXSelected", Id::Bubble(guid)) => Some(state.marked.as_ref() == Some(guid)),
+            ("AXSelected", Id::Bubble(guid)) => {
+                let guid = &state.behind(guid);
+                Some(state.marked.as_ref() == Some(guid) && state.line(guid).is_some_and(|line| !line.text.is_empty()))
+            }
             ("AXEnabled", Id::SheetButton("Done")) => {
                 Some(matches!(state.sheet, Some(Sheet::Name { noticed: true, .. })))
             }
@@ -545,7 +580,9 @@ impl Element for FakeElement {
     fn frame(&self) -> Read<Rect> {
         let state = self.read()?;
         let (x, width) = match &self.id {
-            Id::Bubble(guid) => (if state.line(guid).ok_or(Unreadable)?.from_me { 1090.0 } else { 310.0 }, 200.0),
+            Id::Bubble(guid) => {
+                (if state.line(&state.behind(guid)).ok_or(Unreadable)?.from_me { 1090.0 } else { 310.0 }, 200.0)
+            }
             Id::Transcript => (300.0, 1000.0),
             _ => (0.0, 1300.0),
         };
@@ -576,13 +613,22 @@ impl Element for FakeElement {
         match (action, &self.id) {
             ("AXShowMenu", id) => {
                 let menu = match id {
-                    Id::Bubble(guid) => MenuOf::Message(guid.clone()),
+                    Id::Bubble(guid) => MenuOf::Message(state.behind(guid)),
                     Id::Person(address) => MenuOf::Person(address.clone()),
                     _ => MenuOf::Title,
                 };
                 state.opened += 1;
                 state.menu = state.opens_menus.then_some(menu);
                 if let Some(hook) = state.after_menu.take() {
+                    hook(&mut state);
+                }
+            }
+            ("AXScrollToVisible", Id::Bubble(guid)) => {
+                state.in_view = state.behind(guid);
+                if state.thread.is_some() {
+                    state.thread_end = None;
+                }
+                if let Some(hook) = state.after_scroll.take() {
                     hook(&mut state);
                 }
             }
@@ -682,6 +728,10 @@ pub struct FakeMac {
 }
 
 impl FakeMac {
+    pub fn element(&self, id: Id) -> FakeElement {
+        FakeElement { state: self.state.clone(), id }
+    }
+
     pub fn new(chats: Vec<Conversation>) -> Self {
         let state = State {
             open: chats[0].guid.clone(),
@@ -725,6 +775,11 @@ impl FakeMac {
             writes_late: None,
             menu_lasts: None,
             opened: 0,
+            holds: None,
+            in_view: String::new(),
+            swapped: None,
+            after_scroll: None,
+            thread_end: None,
             missing: HashSet::new(),
             after_menu: None,
             after_write: None,

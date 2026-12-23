@@ -8,11 +8,11 @@ use std::time::Duration;
 use petrel_proto::{Chat, ErrorCode, FeatureState, Message, ReactionKind};
 
 use super::screen::{
-    Node, Screen, Sought, Trouble, chat_identifier, chat_in_item, everything, first, named_buttons, normalized,
-    recipients, refuse, same_chat, same_emoji, shows_address,
+    Node, Place, Screen, Sought, Strip, Trouble, chat_identifier, chat_in_item, everything, first, named_buttons,
+    normalized, part_index, recipients, refuse, same_chat, same_emoji, shows_address,
 };
 use super::system::{Element, Key, NoDiskAccess, Read, System};
-use super::{Action, Driver, Refusal, states};
+use super::{Action, Driver, Near, Refusal, states};
 
 /// How long an action may take to its last button, and with everything put back. The last read can
 /// hang for a second more.
@@ -26,6 +26,8 @@ const MENU: Duration = Duration::from_millis(1500);
 const STEP: Duration = Duration::from_millis(100);
 /// Messages passes over a press that comes right after the change that allows it.
 const SETTLE: Duration = Duration::from_millis(300);
+/// How long to wait for a link to select its bubble before it is opened again.
+const SELECTS: Duration = Duration::from_millis(1500);
 /// Somebody who was in Messages this recently is taken to be there still.
 const RECENTLY: Duration = Duration::from_secs(15);
 /// How long the conversation in the window may lag behind the chat that is open.
@@ -98,6 +100,11 @@ pub struct Messages<S: System> {
     /// What this action opened, and the element it turned out to be.
     opened: RefCell<Vec<(Thing, Option<S::Element>)>>,
     typing: RefCell<Option<Typing>>,
+    near: Near,
+    /// What was seen of the conversation around the message that is no text.
+    strip: RefCell<Option<Strip<S::Element>>>,
+    /// Whether looking for it moved the conversation.
+    moved: Cell<bool>,
     /// When this action brought Messages to the front.
     in_front: Cell<Option<Duration>>,
     /// When a chat was opened whose conversation did not get into the window while that was looked at.
@@ -136,7 +143,7 @@ impl<S: System> Driver for Messages<S> {
 }
 
 impl<S: System> Messages<S> {
-    pub fn new(mac: S) -> Self {
+    pub fn new(mac: S, near: Near) -> Self {
         Self {
             mac,
             until: Cell::default(),
@@ -144,6 +151,9 @@ impl<S: System> Messages<S> {
             acted: Cell::default(),
             opened: RefCell::default(),
             typing: RefCell::default(),
+            near,
+            strip: RefCell::default(),
+            moved: Cell::default(),
             in_front: Cell::default(),
             lags_since: Cell::default(),
         }
@@ -317,9 +327,27 @@ impl<S: System> Messages<S> {
             let menu = self.open_menu(message, sought, bubble, "reply…")?;
             self.alone(chat, &menu, "")?;
             self.press(&self.item(&menu, "reply…")?, NOT_OPENED)?;
+            // The button that leaves the thread in which the message was.
+            let thread = RefCell::new(None);
             let in_thread = |screen: &Screen<S::Element>| -> Done<bool> {
                 let Some(transcript) = screen.transcript() else { return Ok(false) };
-                Ok(self.is_open(chat)? && transcript.leave_thread()?.is_some() && sought.find(&transcript)?.is_some())
+                let leave = transcript.leave_thread()?;
+                if !self.is_open(chat)? || leave.is_none() {
+                    return Ok(false);
+                }
+                if *thread.borrow() == leave {
+                    return Ok(true);
+                }
+                if sought.find(&transcript)?.is_some() {
+                    thread.replace(leave);
+                    return Ok(true);
+                }
+                // It opens at the end, and the message is at the top.
+                if let Some(first) = transcript.bubbles()?.first() {
+                    self.nobody(chat, screen)?;
+                    first.element.perform("AXScrollToVisible");
+                }
+                Ok(false)
             };
             let field = self.wait(NOT_OPENED, |screen| Ok(if in_thread(screen)? { screen.field() } else { None }))?;
             self.send(chat, &field, text, in_thread)
@@ -858,7 +886,7 @@ impl<S: System> Messages<S> {
     /// or its name. The window follows some time after the preferences and the list.
     fn certain(&self, chat: &Chat, screen: &Screen<S::Element>) -> Done {
         let shown = match self.last_message(chat) {
-            Some((_, sought)) => match screen.transcript() {
+            Some(sought) => match screen.transcript() {
                 Some(transcript) => sought.find(&transcript)?.is_some(),
                 None => false,
             },
@@ -871,11 +899,15 @@ impl<S: System> Messages<S> {
         if shown { Ok(()) } else { refuse(ErrorCode::Ambiguous, NOT_THIS_CHAT) }
     }
 
-    /// The last message of a chat as a link says it, and what its bubble shows.
-    fn last_message(&self, chat: &Chat) -> Option<(String, Sought)> {
+    /// What the bubble of the last message of a chat shows.
+    fn last_message(&self, chat: &Chat) -> Option<Sought> {
         let message = chat.last_message.as_ref()?;
         let part = message.parts.iter().map(part_index).max()?;
-        Some((message_link(message, part), Sought::new(&self.mac, message, part).ok()?))
+        self.sought(message, part, None).ok()
+    }
+
+    fn sought(&self, message: &Message, part: u32, keep: Option<&Sought>) -> Done<Sought> {
+        Sought::new(&self.mac, message, part, &(self.near)(message).unwrap_or_default(), keep)
     }
 
     /// The last look before the button of a sheet this action opened. A sheet that hides the
@@ -1097,14 +1129,41 @@ impl<S: System> Messages<S> {
         bubble: &S::Element,
         item: &str,
     ) -> Done<Screen<S::Element>> {
-        // A bubble that is not in view opens no menu, and says that it did.
-        bubble.perform("AXScrollToVisible");
-        self.mac.sleep(SETTLE);
+        let mut bubble = bubble.clone();
+        let mut looks = 0;
+        loop {
+            // A bubble that is not in view opens no menu, and says that it did.
+            bubble.perform("AXScrollToVisible");
+            self.mac.sleep(SETTLE);
+            if sought.anchor.is_none() {
+                break;
+            }
+            // Scrolling can swap the elements of photos that look the same.
+            self.moved.set(false);
+            let found = self.find_beside(message, sought)?;
+            if found == bubble && !self.moved.get() {
+                break;
+            }
+            looks += 1;
+            if looks == 3 {
+                return refuse(ErrorCode::Ambiguous, NOT_CERTAIN);
+            }
+            bubble = found;
+        }
+        let anchor = sought.anchor.as_ref().map(|(anchor, _)| &**anchor);
         self.alone(&message.chat, &self.screen()?, "")?;
-        self.press_menu(bubble)?;
+        self.press_menu(&bubble)?;
         self.wait_menu(item, NOT_OFFERED, |screen| {
             let Some(transcript) = screen.transcript() else { return Ok(false) };
-            Ok(sought.find(&transcript)?.as_ref() == Some(bubble))
+            if sought.anchor.is_none() {
+                return Ok(sought.find(&transcript)?.as_ref() == Some(&bubble));
+            }
+            let shown = transcript.bubbles()?;
+            let sought = self.sought(message, sought.part, anchor)?;
+            let mut strip = self.strip.borrow_mut();
+            let Some(strip) = strip.as_mut() else { return Ok(false) };
+            Ok(strip.take(&shown, &sought)
+                && matches!(sought.find_beside(strip, &shown), Place::Here(found) if found == bubble))
         })
     }
 
@@ -1319,18 +1378,78 @@ impl<S: System> Messages<S> {
 
     /// Goes to a message, does `work` there and brings the chat back that was open.
     fn at_message(&self, message: &Message, part: u32, work: impl FnOnce(&Sought, &S::Element) -> Done) -> Done {
-        let sought = Sought::new(&self.mac, message, part)?;
+        let sought = self.sought(message, part, None)?;
         let back = self.arrive()?;
-        let found = self.find(&message.chat, &message_link(message, part), &sought);
+        let found = self.find(message, &sought);
         let done = found.and_then(|bubble| work(&sought, &bubble));
         self.go_back(&back);
         done
     }
 
-    /// Opens the link of a message and finds its bubble, once the same one was there twice in a row: the list moves while a chat
-    /// opens, and reuses its bubbles for other messages. Messages selects the bubble a link is for,
-    /// which is the proof that the list already is this chat's.
-    fn find(&self, chat: &str, link: &str, sought: &Sought) -> Done<S::Element> {
+    /// Goes to a part of a message and finds its bubble. A link to a photo does nothing, so what is no text
+    /// is found from the nearest text.
+    fn find(&self, message: &Message, sought: &Sought) -> Done<S::Element> {
+        let Some((anchor, _)) = &sought.anchor else { return self.find_text(&message.chat, sought) };
+        self.find_text(&message.chat, anchor)?;
+        self.strip.take();
+        self.find_beside(message, sought)
+    }
+
+    /// Finds the bubble of what is no text once its anchor is in the window, and scrolls for as long as it
+    /// takes more of the conversation to be certain.
+    fn find_beside(&self, message: &Message, sought: &Sought) -> Done<S::Element> {
+        let Some((anchor, _)) = &sought.anchor else { return refuse(ErrorCode::Ambiguous, NOT_CERTAIN) };
+        let mut last = None;
+        let mut asked: Option<Duration> = None;
+        let found = self.wait(NOT_CERTAIN, |screen| {
+            let before = last.take();
+            let Some(transcript) = screen.transcript() else { return Ok(None) };
+            if !self.is_open(&message.chat)? {
+                return Ok(None);
+            }
+            let shown = transcript.bubbles()?;
+            // Read after the window, which has a message later than the database.
+            let sought = self.sought(message, sought.part, Some(anchor))?;
+            // Another text can look like the one whose link was opened, so there is no other to count from.
+            let Some((anchor, _)) = &sought.anchor else { return Ok(None) };
+            let mut strip = self.strip.borrow_mut();
+            if !strip.as_mut().is_some_and(|strip| strip.take(&shown, &sought)) {
+                // The element of the anchor can have become another's as well.
+                let mut selected = anchor.find(&transcript)?;
+                if let Some(bubble) = &selected
+                    && !bubble.flag("AXSelected")?.unwrap_or(false)
+                {
+                    selected = None;
+                }
+                let Some(new) = selected.and_then(|element| Strip::new(&shown, &element)) else {
+                    if asked.is_none_or(|asked| self.mac.now() > asked + SELECTS) {
+                        self.nobody(&message.chat, screen)?;
+                        asked = Some(self.mac.now());
+                        self.moved.set(true);
+                        self.mac.open(&message_link(&anchor.guid, anchor.part));
+                    }
+                    return Ok(None);
+                };
+                *strip = Some(new);
+            }
+            match strip.as_ref().map(|strip| sought.find_beside(strip, &shown)) {
+                Some(Place::Here(found)) => last = Some(found),
+                Some(Place::Further(edge)) => {
+                    self.nobody(&message.chat, screen)?;
+                    self.moved.set(true);
+                    edge.perform("AXScrollToVisible");
+                }
+                _ => {}
+            }
+            Ok(if last == before { last.clone() } else { None })
+        });
+        found.map_err(ambiguous)
+    }
+
+    /// Opens the link of a message and finds its bubble, once the same one was there twice in a row: the
+    /// list moves while a chat opens, and reuses its bubbles for other messages. Messages selects the bubble
+    /// a link is for, which is the proof that the list already is this chat's.
+    fn find_text(&self, chat: &str, sought: &Sought) -> Done<S::Element> {
         // One like it that is still selected from before would pass for it.
         let is_selected = |screen: &Screen<S::Element>| -> Done<bool> {
             let Some(transcript) = screen.transcript() else { return Ok(false) };
@@ -1338,7 +1457,7 @@ impl<S: System> Messages<S> {
             Ok(found.map(|bubble| bubble.flag("AXSelected")).transpose()?.flatten().unwrap_or(false))
         };
         self.wait(NOT_CERTAIN, |screen| Ok((!is_selected(screen)?).then_some(()))).map_err(ambiguous)?;
-        self.mac.open(link);
+        self.mac.open(&message_link(&sought.guid, sought.part));
         let mut last: Option<S::Element> = None;
         let mut selected = false;
         let found = self.wait(NOT_CERTAIN, |screen| {
@@ -1390,8 +1509,9 @@ impl<S: System> Messages<S> {
         let is_doubtful = (moves || lags) && self.certain(chat, &self.screen()?).is_ok();
         let last = self.last_message(chat);
         if is_doubtful {
-            let Some((link, sought)) = last else { return refuse(ErrorCode::Ambiguous, NOT_THIS_CHAT) };
-            return self.find(&chat.guid, &link, &sought).map(drop);
+            let Some(sought) = last else { return refuse(ErrorCode::Ambiguous, NOT_THIS_CHAT) };
+            let Some(message) = &chat.last_message else { return refuse(ErrorCode::Ambiguous, NOT_THIS_CHAT) };
+            return self.find(message, &sought).map(drop);
         }
         if moves {
             self.mac.open(&chat_link(&chat.guid));
@@ -1408,13 +1528,14 @@ impl<S: System> Messages<S> {
                 Err(_) => {}
             }
             // It can be scrolled to another place.
-            if let Some((link, _)) = &last
+            if let Some(last) = &last
                 && !asked
                 && self.mac.now() > start + Duration::from_secs(1)
             {
                 asked = true;
                 self.nobody(&chat.guid, screen)?;
-                self.mac.open(link);
+                let last = last.anchor.as_ref().map_or(last, |(anchor, _)| anchor);
+                self.mac.open(&message_link(&last.guid, last.part));
             }
             Ok(None)
         })
@@ -1525,13 +1646,6 @@ impl<S: System> Messages<S> {
 const NO_DISK_ACCESS: &str =
     "give Petrel access to the disk of the Mac, in System Settings, Privacy & Security, Full Disk Access";
 
-fn part_index(part: &petrel_proto::Part) -> u32 {
-    use petrel_proto::Part::{Attachment, Text, Unsent};
-    match part {
-        Text { index, .. } | Attachment { index, .. } | Unsent { index } => *index,
-    }
-}
-
 /// When something could not be told apart in time, that is what the refusal is for.
 fn ambiguous(trouble: Trouble) -> Trouble {
     match trouble {
@@ -1569,8 +1683,8 @@ fn line_breaks(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-fn message_link(message: &Message, part: u32) -> String {
-    link(&[("message-guid", &format!("p:{part}/{}", message.guid))])
+fn message_link(guid: &str, part: u32) -> String {
+    link(&[("message-guid", &format!("p:{part}/{guid}"))])
 }
 
 fn link(query: &[(&str, &str)]) -> String {

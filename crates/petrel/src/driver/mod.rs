@@ -43,14 +43,17 @@ pub fn on_console() -> bool {
     false
 }
 
+/// Reads the conversation around a message as it is now, oldest first.
+pub type Near = Box<dyn Fn(&Message) -> Option<Vec<Message>>>;
+
 /// The driver of this Mac. It has to be made on the thread it is used on.
 #[cfg(target_os = "macos")]
-pub fn open() -> impl Driver {
-    messages::Messages::new(mac::ThisMac::new())
+pub fn open(near: Near) -> impl Driver {
+    messages::Messages::new(mac::ThisMac::new(), near)
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn open() -> impl Driver {
+pub fn open(_: Near) -> impl Driver {
     NoMac
 }
 

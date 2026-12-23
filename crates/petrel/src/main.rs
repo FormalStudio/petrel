@@ -118,7 +118,8 @@ async fn serve(paths: Paths) -> Result<()> {
         )
     })?;
     let journal = Journal::open(&paths.journal())?;
-    let hands = act::Hands::new(driver::open)?;
+    let near = chatdb::near(paths.messages(), paths.home.clone());
+    let hands = act::Hands::new(move || driver::open(Box::new(near.clone())))?;
     let macos = std::process::Command::new("/usr/bin/sw_vers").arg("-productVersion").output();
     let macos = macos.map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned()).unwrap_or_default();
     let tls = RustlsConfig::from_config(Arc::new(identity.tls()?));
