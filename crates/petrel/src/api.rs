@@ -666,6 +666,11 @@ async fn add_webhook(State(app): Shared, Json(new): Json<NewWebhook>) -> Result<
     if !["http", "https"].contains(&url.scheme()) {
         return Err(invalid("a webhook is an http or https URL"));
     }
+    if app.courier.refuses(&url).await {
+        return Err(invalid(
+            "a webhook in the local network has to be named in webhook_hosts in config.toml on the Mac",
+        ));
+    }
     let webhook = Webhook { id: uuid::Uuid::new_v4().to_string(), url: url.into(), events: new.events };
     let secret = crate::config::random_secret();
     app.journal.add_webhook(&webhook, &secret)?;

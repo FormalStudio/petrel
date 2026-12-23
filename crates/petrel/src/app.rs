@@ -13,6 +13,7 @@ use crate::config::Paths;
 use crate::contacts::{AddressBook, Book};
 use crate::driver::Refusal;
 use crate::journal::Journal;
+use crate::webhooks::Courier;
 
 pub struct App {
     pub paths: Paths,
@@ -21,6 +22,7 @@ pub struct App {
     pub address_book: AddressBook,
     pub macos: String,
     pub token: String,
+    pub courier: Courier,
     /// Something was queued.
     pub outbox: Notify,
     messages: PathBuf,
@@ -48,7 +50,14 @@ macro_rules! get {
 }
 
 impl App {
-    pub fn new(paths: Paths, journal: Journal, hands: Hands, token: String, macos: String) -> Arc<Self> {
+    pub fn new(
+        paths: Paths,
+        journal: Journal,
+        hands: Hands,
+        token: String,
+        macos: String,
+        courier: Courier,
+    ) -> Arc<Self> {
         Arc::new(Self {
             messages: paths.messages(),
             address_book: AddressBook::new(&paths.home),
@@ -57,6 +66,7 @@ impl App {
             hands,
             macos,
             token,
+            courier,
             outbox: Notify::new(),
             readers: Mutex::default(),
             link: RwLock::default(),

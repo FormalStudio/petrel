@@ -287,6 +287,14 @@ A `POST` of the event as JSON for each numbered event of the types asked for, si
 `Petrel-Signature: sha256=<HMAC-SHA256 of the body>`. The key is the `secret` in the answer that made the
 webhook, and is told only there. Repeated with growing pauses for a day, in order per hook.
 
+A webhook goes to the internet. One on this Mac or in its network has to be named by the owner in
+`config.toml`, because the token alone must not reach the other services there. The address is checked when
+the webhook is made and at every delivery, and redirects are not followed.
+
+```toml
+webhook_hosts = ["127.0.0.1:5678", "homeassistant.local:8123"]
+```
+
 ## Storage and permissions
 
 Everything of Petrel's is in `~/Library/Application Support/Petrel`: `config.toml`, `token`,

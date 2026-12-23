@@ -38,10 +38,9 @@ pub fn parts(body: Body) -> Vec<Part> {
         }
     }
     // A file the text does not place still belongs to the message.
-    let mut next = parts.iter().map(|part| index(part) + 1).max().unwrap_or(0);
-    for attachment in left.into_iter().flatten() {
-        parts.push(Part::Attachment { index: next, attachment });
-        next += 1;
+    let next = parts.iter().map(|part| index(part) + 1).max().unwrap_or(0);
+    for (index, attachment) in (next..).zip(left.into_iter().flatten()) {
+        parts.push(Part::Attachment { index, attachment });
     }
     for gone in unsent_parts(body.summary) {
         if !parts.iter().any(|part| index(part) == gone) {

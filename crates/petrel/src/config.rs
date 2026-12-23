@@ -23,6 +23,8 @@ pub struct Config {
     /// A certificate and key in PEM to use instead of the one Petrel makes.
     pub cert: Option<PathBuf>,
     pub key: Option<PathBuf>,
+    /// The places on this Mac and in its network that webhooks may go to, as `host:port`.
+    pub webhook_hosts: Vec<String>,
 }
 
 /// Where everything is.

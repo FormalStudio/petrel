@@ -41,8 +41,8 @@ fn measure(paths: &Paths, folder: &Path) -> Result<()> {
     let sql =
         "SELECT c.guid FROM chat_message_join j JOIN chat c ON c.ROWID = j.chat_id GROUP BY 1 ORDER BY count(*) DESC";
     let busiest: String = writer.query_row(sql, [], |row| row.get(0))?;
-    report("sync", 50, 20, || Ok(drop(serde_json::to_vec(&db.snapshot(ChatDb::chats)?)?)))?;
-    report("a page of 50", 10, 50, || Ok(drop(serde_json::to_vec(&db.before(&busiest, None, 50)?)?)))?;
+    report("sync", 50, 20, || Ok(serde_json::to_vec(&db.snapshot(ChatDb::chats)?)?))?;
+    report("a page of 50", 10, 50, || Ok(serde_json::to_vec(&db.before(&busiest, None, 50)?)?))?;
     report("one look of the watcher", 50, 20, || {
         db.digests(2000)?;
         db.placed_count()?;
@@ -50,10 +50,17 @@ fn measure(paths: &Paths, folder: &Path) -> Result<()> {
         Ok(())
     })?;
     let search = crate::chatdb::Search { text: "qqqqqqqq".to_owned(), limit: 50, ..Default::default() };
-    report("a search that finds nothing", 500, 3, || Ok(drop(db.search(&search)?)))?;
+    report("a search that finds nothing", 500, 3, || Ok(db.search(&search)?))?;
 
     let hands = crate::act::Hands::new(crate::driver::new)?;
-    let app = App::new(copy.clone(), Journal::open(&copy.journal())?, hands, String::new(), String::new());
+    let app = App::new(
+        copy.clone(),
+        Journal::open(&copy.journal())?,
+        hands,
+        String::new(),
+        String::new(),
+        crate::webhooks::Courier::new(Vec::new())?,
+    );
     let mut frames = app.journal.subscribe();
     let watching = app.clone();
     // It ends with the process.
@@ -73,12 +80,13 @@ fn measure(paths: &Paths, folder: &Path) -> Result<()> {
 }
 
 /// Runs it `times` times and prints the median beside its budget, in milliseconds.
-fn report(what: &str, budget: u64, times: usize, mut run: impl FnMut() -> Result<()>) -> Result<()> {
+fn report<T>(what: &str, budget: u64, times: usize, mut run: impl FnMut() -> Result<T>) -> Result<()> {
     let mut took = Vec::with_capacity(times);
     for _ in 0..times {
         let start = Instant::now();
-        run()?;
+        let made = run()?;
         took.push(start.elapsed());
+        drop(made);
     }
     took.sort();
     let millis = |time: Duration| time.as_secs_f64() * 1000.0;

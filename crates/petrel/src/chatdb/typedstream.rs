@@ -341,9 +341,9 @@ impl Reader<'_> {
     fn attributes(&self, value: &Value, budget: &mut usize) -> Result<Vec<(String, Attribute)>> {
         let Some(values) = self.instance(value, b"NSDictionary") else { return Ok(Vec::new()) };
         let mut found = Vec::new();
-        for pair in values.get(1..).unwrap_or_default().chunks_exact(2) {
-            let Some(name) = self.text(&pair[0]) else { continue };
-            let attribute = self.attribute(&pair[1]);
+        for [name, value] in values.get(1..).unwrap_or_default().as_chunks::<2>().0 {
+            let Some(name) = self.text(name) else { continue };
+            let attribute = self.attribute(value);
             let size = 8 + name.len() + attribute.text().map_or(0, str::len);
             *budget = budget.checked_sub(size).ok_or(Unreadable("too much in it"))?;
             found.push((name, attribute));

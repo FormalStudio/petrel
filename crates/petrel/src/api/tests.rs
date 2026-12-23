@@ -12,6 +12,7 @@ use crate::act::Hands;
 use crate::chatdb::fixture::{DM, Fixture, Said, now as millis};
 use crate::config::Paths;
 use crate::journal::Journal;
+use crate::webhooks::Courier;
 
 /// The whole server without its TLS, on a database of made up messages.
 struct Server {
@@ -23,6 +24,10 @@ struct Server {
 
 impl Server {
     async fn new() -> Self {
+        Self::with_webhook_hosts(Vec::new()).await
+    }
+
+    async fn with_webhook_hosts(named: Vec<String>) -> Self {
         let fixture = Fixture::new();
         let messages = fixture.dir.join("Library/Messages");
         std::fs::create_dir_all(&messages).unwrap();
@@ -33,7 +38,14 @@ impl Server {
         }
         let paths = Paths::at(fixture.dir.clone(), fixture.dir.join("data")).unwrap();
         let journal = Journal::open(&paths.journal()).unwrap();
-        let app = App::new(paths, journal, Hands::new(crate::driver::new).unwrap(), "secret".into(), "27.3".into());
+        let app = App::new(
+            paths,
+            journal,
+            Hands::new(crate::driver::new).unwrap(),
+            "secret".into(),
+            "27.3".into(),
+            Courier::new(named).unwrap(),
+        );
         let watching = app.clone();
         std::thread::spawn(move || crate::runner::run(&watching));
         tokio::spawn(crate::outbox::run(app.clone()));
@@ -201,9 +213,10 @@ async fn files_go_both_ways() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_webhook_gets_signed_events_in_order_and_again_after_an_error() {
-    let server = Server::new().await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/hook", listener.local_addr().unwrap());
+    let place = listener.local_addr().unwrap().to_string();
+    let server = Server::with_webhook_hosts(vec![place.clone()]).await;
+    let url = format!("http://{place}/hook");
     let (seen, mut hooks) = tokio::sync::mpsc::unbounded_channel();
     let handler = post(move |headers: HeaderMap, body: String| async move {
         let first = !body.contains("SECOND") && !headers.contains_key("never");
@@ -216,7 +229,7 @@ async fn a_webhook_gets_signed_events_in_order_and_again_after_an_error() {
     let body = json!({"url": url, "events": ["message"]});
     let created: WebhookCreated =
         server.request("POST", "/webhooks").json(&body).send().await.unwrap().json().await.unwrap();
-    tokio::spawn(crate::webhooks::run(server.app.clone(), reqwest::Client::new()));
+    tokio::spawn(crate::webhooks::run(server.app.clone()));
     for guid in ["FIRST", "SECOND"] {
         server.fixture.say(Said { chat: 1, guid, text: Some("x"), from: Some(1), date: millis() });
     }
@@ -224,5 +237,14 @@ async fn a_webhook_gets_signed_events_in_order_and_again_after_an_error() {
         let (signature, body) = tokio::time::timeout(Duration::from_secs(10), hooks.recv()).await.unwrap().unwrap();
         assert!(body.contains(guid), "{guid} in {body}");
         assert_eq!(signature, format!("sha256={}", crate::webhooks::sign(&created.secret, body.as_bytes())));
+    }
+}
+
+#[tokio::test]
+async fn a_webhook_cannot_reach_the_other_services_of_the_mac() {
+    let server = Server::new().await;
+    for url in ["http://127.0.0.1:3773/", "http://localhost:3773/", "file:///etc/passwd"] {
+        let body = serde_json::json!({"url": url, "events": []});
+        assert_eq!(server.refused("POST", "/webhooks", body).await, ErrorCode::Invalid, "{url}");
     }
 }

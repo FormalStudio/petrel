@@ -115,7 +115,14 @@ async fn serve(paths: Paths) -> Result<()> {
     let macos = std::process::Command::new("/usr/bin/sw_vers").arg("-productVersion").output();
     let macos = macos.map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned()).unwrap_or_default();
     let tls = RustlsConfig::from_config(Arc::new(identity.tls()?));
-    let app = App::new(paths, journal, hands, identity.token.clone(), macos);
+    let app = App::new(
+        paths,
+        journal,
+        hands,
+        identity.token.clone(),
+        macos,
+        webhooks::Courier::new(config.webhook_hosts.clone())?,
+    );
     app.set_link(link::read());
     app.set_mute(script::obstacle(false));
     let asking = app.clone();
@@ -142,8 +149,7 @@ async fn serve(paths: Paths) -> Result<()> {
         }
     });
     let sending = tokio::spawn(outbox::run(app.clone()));
-    let client = webhook_client()?;
-    tokio::spawn(webhooks::run(app.clone(), client));
+    tokio::spawn(webhooks::run(app.clone()));
 
     let address = config.listen.unwrap_or(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port(&config))));
     tracing::info!(%address, version = env!("CARGO_PKG_VERSION"), "listening");
@@ -165,10 +171,4 @@ async fn terminated() {
         }
         _ => std::future::pending().await,
     }
-}
-
-fn webhook_client() -> Result<reqwest::Client> {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let builder = reqwest::Client::builder().timeout(Duration::from_secs(10));
-    Ok(builder.redirect(reqwest::redirect::Policy::none()).user_agent("Petrel").build()?)
 }
