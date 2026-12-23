@@ -74,6 +74,7 @@ fn states(reason: impl Fn(Feature) -> Option<String>) -> Vec<FeatureState> {
 
 /// One thing to do in Messages. The messages and chats are as chat.db had them a moment ago.
 #[derive(Clone, Debug)]
+#[cfg_attr(not(any(target_os = "macos", test)), expect(dead_code, reason = "only a Mac does them"))]
 pub enum Action {
     React {
         message: Message,

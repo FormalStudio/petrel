@@ -27,6 +27,7 @@ pub enum Content<'a> {
     File(&'a Path),
 }
 
+#[cfg(target_os = "macos")]
 const NOT_ALLOWED: &str = "macOS does not let Petrel control Messages: allow it on the Mac in System Settings, Privacy & Security, Automation";
 
 /// Why sending does not work now, or None when it does. With `ask`, macOS may put up its question,
