@@ -629,9 +629,10 @@ impl ChatDb {
         Ok(Page { messages: found.iter().filter_map(|row| messages.remove(row)).collect(), more })
     }
 
-    /// In the order they arrived on the Mac, oldest first.
-    pub fn after_row(&self, row: i64, limit: u32) -> Result<Page> {
-        let mut messages = self.messages("m.ROWID > ?1 ORDER BY m.ROWID LIMIT ?2", [row, i64::from(limit) + 1])?;
+    /// In the order they arrived on the Mac, oldest first, up to the row `last`.
+    pub fn after_row(&self, row: i64, last: i64, limit: u32) -> Result<Page> {
+        let range = "m.ROWID > ?1 AND m.ROWID <= ?2 ORDER BY m.ROWID LIMIT ?3";
+        let mut messages = self.messages(range, [row, last, i64::from(limit) + 1])?;
         let more = messages.len() > limit as usize;
         messages.truncate(limit as usize);
         Ok(Page { messages, more })

@@ -219,7 +219,7 @@ constant time.
 | `GET /v1/chats/{chat}/messages?before=&after=&around=&limit=` | A page, newest first. `before` and `after` are positions, `around` is the guid of a message |
 | `GET /v1/messages/{message}` | One message |
 | `GET /v1/messages?guids=` | Up to 200 messages by guid |
-| `GET /v1/messages?after_row=&limit=` | A page of every chat in the order messages reached the Mac, oldest first |
+| `GET /v1/messages?after_row=&limit=` | A page of every chat in the order messages reached the Mac, oldest first. It ends before a message that has no chat yet, for two seconds at most |
 | `GET /v1/search?q=&chat=&from=&has=&since=&until=&before=&limit=` | A page, newest first. `chat` and `from` take several values with commas between them, and `from=me` is the owner. `has` is `image`, `video`, `audio`, `file` or `link` |
 | `GET /v1/attachments/{attachment}?as=original\|web&size=` | The file, with ranges. `web` turns HEIC into JPEG and CAF into M4A; `size` is the longest side in pixels |
 | `GET /v1/contacts` | Names and addresses, with an `ETag` |

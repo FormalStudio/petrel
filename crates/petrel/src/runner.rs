@@ -38,6 +38,7 @@ pub fn run(app: &Arc<App>) -> Result<()> {
         } else {
             watcher.confirm(&app.journal)?;
         }
+        app.set_settled(watcher.settled(Instant::now()));
         if look {
             looked = Some(now);
             let seen = app.address_book.stamp();

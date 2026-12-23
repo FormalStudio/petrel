@@ -237,7 +237,10 @@ async fn some_messages(State(app): Shared, Query(query): Query<Which>) -> Result
             let guids = several(Some(guids))?;
             Ok(Json(app.read(move |db| db.messages_by_guid(&guids)).await?).into_response())
         }
-        (None, Some(row)) => Ok(Json(app.read(move |db| db.after_row(row, limit)).await?).into_response()),
+        (None, Some(row)) => {
+            let settled = app.settled();
+            Ok(Json(app.read(move |db| db.after_row(row, settled, limit)).await?).into_response())
+        }
         _ => Err(invalid("either guids or after_row")),
     }
 }

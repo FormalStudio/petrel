@@ -1,6 +1,7 @@
 //! What the parts of the server share.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -28,6 +29,8 @@ pub struct App {
     messages: PathBuf,
     readers: Mutex<Vec<ChatDb>>,
     link: RwLock<Link>,
+    /// The last row that has no unfinished one before it (`Watcher::settled`).
+    settled: AtomicI64,
     /// Why nothing can be sent.
     mute: RwLock<Option<String>>,
     book: RwLock<Arc<Book>>,
@@ -70,6 +73,7 @@ impl App {
             outbox: Notify::new(),
             readers: Mutex::default(),
             link: RwLock::default(),
+            settled: AtomicI64::new(i64::MAX),
             mute: RwLock::default(),
             book: RwLock::default(),
         })
@@ -100,6 +104,15 @@ impl App {
             result
         });
         read.await.map_err(|_| Refusal::new(ErrorCode::Internal, "reading stopped halfway"))?.map_err(Refusal::from)
+    }
+
+    pub fn set_settled(&self, row: i64) {
+        self.settled.store(row, Ordering::Release);
+    }
+
+    /// To be asked before the database is read, so that it has everything up to there.
+    pub fn settled(&self) -> i64 {
+        self.settled.load(Ordering::Acquire)
     }
 
     pub fn link(&self) -> Link {
@@ -136,7 +149,8 @@ impl App {
     }
 
     pub async fn info(self: &Arc<Self>) -> Result<Info> {
-        let (account, row) = self.read(|db| Ok((db.account()?, db.last_row()?))).await?;
+        let settled = self.settled();
+        let (account, row) = self.read(move |db| Ok((db.account()?, db.last_row()?.min(settled)))).await?;
         let (epoch, seq) = self.journal.position()?;
         Ok(Info {
             version: env!("CARGO_PKG_VERSION").to_owned(),

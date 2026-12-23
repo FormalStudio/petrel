@@ -42,7 +42,7 @@ pub struct Info {
     pub account: Option<String>,
     pub epoch: String,
     pub seq: Seq,
-    /// The newest row of the Mac's message table.
+    /// The newest row of the Mac's message table that has no unfinished one before it, for `after_row`.
     #[serde(default)]
     pub row: i64,
     pub link: Link,

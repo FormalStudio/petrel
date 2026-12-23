@@ -67,6 +67,14 @@ impl Watcher {
         Ok(self.db.version()?)
     }
 
+    /// Up to which row nothing is missing any more. A row without its chat is in no answer, and who goes
+    /// on after a later one would never get it. One that stays without is not waited for.
+    pub fn settled(&self, now: Instant) -> i64 {
+        let newest = self.state.ahead.last().map_or(self.state.last_row, |row| self.state.last_row.max(*row));
+        let mut fresh = self.pending.iter().filter(|(_, since)| now.duration_since(**since) < PATIENCE);
+        fresh.next().map_or(newest, |(row, _)| row - 1)
+    }
+
     /// Rows that wait for their other half.
     pub fn is_waiting(&self) -> bool {
         !self.pending.is_empty()
@@ -363,6 +371,25 @@ mod tests {
         assert_eq!(message.guid, "LATE");
         assert!((188_000..200_000).contains(late));
         assert!(setup.tick().is_empty());
+    }
+
+    #[test]
+    fn nobody_goes_on_after_a_row_that_waits_for_its_chat() {
+        let mut setup = Setup::new();
+        let start = Instant::now();
+        let old = setup.watcher.settled(start);
+        let said = Said { chat: 1, guid: "CODE", text: Some("123456"), from: Some(1), date: millis() };
+        let row = setup.fixture.row(&said);
+        setup.say("NEXT", Some("hi"), Some(1), millis());
+        setup.tick_at(start);
+        assert_eq!((old, setup.watcher.settled(start)), (row - 1, row - 1));
+        assert!(setup.fixture.open().after_row(old, row - 1, 9).unwrap().messages.is_empty());
+        assert_eq!(setup.watcher.settled(start + PATIENCE), row + 1);
+        setup.fixture.place(row, 1);
+        setup.tick_at(start);
+        assert_eq!(setup.watcher.settled(start), row + 1);
+        let page = setup.fixture.open().after_row(old, row + 1, 9).unwrap();
+        assert_eq!(page.messages.iter().map(|m| m.guid.as_str()).collect::<Vec<_>>(), ["CODE", "NEXT"]);
     }
 
     #[test]
