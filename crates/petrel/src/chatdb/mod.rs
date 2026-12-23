@@ -441,6 +441,18 @@ impl ChatDb {
         Ok(self.load_chats(Some(guid), true)?.pop())
     }
 
+    /// The address of the other person in `chat`, when they write over iMessage and Messages has the chat
+    /// down as RCS or SMS. A script that sends to such a chat sends over that service, which is right
+    /// once an iMessage failed: they can have left iMessage without having written since.
+    pub fn misfiled(&self, chat: &str) -> Result<Option<String>> {
+        let sql = "SELECT c.chat_identifier FROM chat c WHERE c.guid = ?1 AND c.style = 45 AND c.service_name != 'iMessage' \
+             AND 'iMessage' = (SELECT m.service FROM message m JOIN chat_message_join j ON j.message_id = m.ROWID \
+             WHERE j.chat_id = c.ROWID AND m.is_from_me = 0 AND m.item_type = 0 ORDER BY j.message_date DESC LIMIT 1) \
+             AND 0 = (SELECT m.error FROM message m JOIN chat_message_join j ON j.message_id = m.ROWID \
+             WHERE j.chat_id = c.ROWID AND m.service = 'iMessage' AND m.item_type = 0 ORDER BY j.message_date DESC LIMIT 1)";
+        self.db.prepare_cached(sql)?.query_row([chat], |row| row.get(0)).optional()
+    }
+
     fn load_chats(&self, only: Option<&str>, with_last: bool) -> Result<Vec<Chat>> {
         let mut unread = HashMap::new();
         // A message that arrived on another device after the chat was read there is read as well.

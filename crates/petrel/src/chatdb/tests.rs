@@ -91,6 +91,26 @@ fn chats_have_members_names_unread_and_the_last_message() {
 }
 
 #[test]
+fn a_chat_filed_as_rcs_is_misfiled_while_the_other_person_writes_over_imessage() {
+    let fixture = Fixture::new();
+    fixture.say(said("A", "hi", Some(1), T));
+    fixture.say(said("B", "sent over RCS", None, T + 1));
+    fixture.db.execute("UPDATE message SET service = 'RCS' WHERE guid = 'B'", []).unwrap();
+    assert_eq!(fixture.open().misfiled(DM).unwrap(), None);
+    fixture.db.execute("UPDATE chat SET service_name = 'RCS'", []).unwrap();
+    assert_eq!(fixture.open().misfiled(DM).unwrap().as_deref(), Some(ANA));
+    assert_eq!(fixture.open().misfiled(GROUP).unwrap(), None);
+    fixture.say(said("C", "never arrived", None, T + 2));
+    fixture.db.execute("UPDATE message SET error = 22 WHERE guid = 'C'", []).unwrap();
+    assert_eq!(fixture.open().misfiled(DM).unwrap(), None);
+    fixture.say(said("D", "still on iMessage", Some(1), T + 3));
+    assert_eq!(fixture.open().misfiled(DM).unwrap().as_deref(), Some(ANA));
+    fixture.say(said("E", "from an Android phone", Some(1), T + 4));
+    fixture.db.execute("UPDATE message SET service = 'RCS' WHERE guid = 'E'", []).unwrap();
+    assert_eq!(fixture.open().misfiled(DM).unwrap(), None);
+}
+
+#[test]
 fn paging_neither_skips_nor_repeats_messages_of_one_millisecond() {
     let fixture = Fixture::new();
     for n in 0..25 {

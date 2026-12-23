@@ -127,6 +127,12 @@ with it, so a repeated request never sends twice: it gets the state of the first
 | `sent` | Its row is in chat.db; the answer has the message |
 | `failed` | `reached` says `no` when it certainly was not sent, and `unknown` otherwise |
 
+Messages can have a conversation down as RCS or SMS although the other person writes over iMessage. A
+script that sends to that conversation sends over RCS or SMS too, so Petrel then sends to the address over
+iMessage. It goes by the newest message of the other person. After an iMessage that failed it sends to the
+conversation again, until one gets through or the other person writes over iMessage. A reply is written in
+Messages itself, which picks the service.
+
 Petrel never repeats a send by itself. A send whose row does not show up within a minute after
 Messages was asked, a crash in between included, becomes `failed` with `reached: unknown`. A client whose
 request got no answer asks with `GET /v1/sends/{id}`, or ends it with `DELETE /v1/sends/{id}`: what is still

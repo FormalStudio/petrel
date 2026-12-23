@@ -90,14 +90,17 @@ async fn hand(app: &Arc<App>, job: &Job) -> std::result::Result<(), Handing> {
             Ok(app.hands.perform(Action::Reply { message, part: target.part, text: text.clone() }).await?)
         }
         Order::Chat { chat, message } => {
+            let guid = chat.clone();
+            let address = app.read(move |db| db.misfiled(&guid)).await?;
+            let target = address.as_deref().map_or(Target::Chat(chat), Target::Address);
             if let Some(upload) = &message.upload {
                 let name = message.name.as_deref().unwrap_or("file");
                 let file = place(app, upload, &job.id, name)
                     .map_err(|error| Handing::Refused(format!("the file cannot be given to Messages: {error}")))?;
-                return Ok(script::send(Target::Chat(chat), Content::File(&file)).await?);
+                return Ok(script::send(target, Content::File(&file)).await?);
             }
             let text = message.text.as_deref().unwrap_or_default();
-            Ok(script::send(Target::Chat(chat), Content::Text(text)).await?)
+            Ok(script::send(target, Content::Text(text)).await?)
         }
         Order::New { addresses, text } => match &addresses[..] {
             [address] => Ok(script::send(Target::Address(address), Content::Text(text)).await?),
