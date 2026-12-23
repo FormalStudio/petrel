@@ -11,7 +11,7 @@ Many home routers quietly drop the Mac's connection to Apple when it has been id
 messages then wait until the Mac notices. `petrel link setup` keeps that connection alive. What was held
 back anyway is still announced, with how late it was.
 
-A new row in the Mac's message database reaches a connected client in about 5 ms. A client that slept or
+A new row in the Mac's message database reaches a connected client in about 12 ms. A client that slept or
 lost its connection picks up at the event it had last.
 
 ## What clients get
