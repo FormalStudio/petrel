@@ -163,22 +163,31 @@ pub struct Guarded<T> {
     _place: Place,
 }
 
-impl<T: AsyncRead + Unpin> AsyncRead for Guarded<T> {
-    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, into: &mut ReadBuf<'_>) -> Poll<Result<()>> {
+impl<T> Guarded<T> {
+    /// Every direction has to ask: a client that never reads its answers leaves the server waiting to write.
+    fn may_stay(&mut self, cx: &mut Context<'_>) -> Result<()> {
         if self.known.get() {
             self.end = None;
         }
         if let Some(end) = &mut self.end
-            && end.as_mut().poll(cx).is_ready()
+            && (end.is_elapsed() || end.as_mut().poll(cx).is_ready())
         {
-            return Poll::Ready(Err(Error::other("nobody showed the token")));
+            return Err(Error::other("nobody showed the token"));
         }
+        Ok(())
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for Guarded<T> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, into: &mut ReadBuf<'_>) -> Poll<Result<()>> {
+        self.may_stay(cx)?;
         Pin::new(&mut self.stream).poll_read(cx, into)
     }
 }
 
 impl<T: AsyncWrite + Unpin> AsyncWrite for Guarded<T> {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, from: &[u8]) -> Poll<Result<usize>> {
+        self.may_stay(cx)?;
         Pin::new(&mut self.stream).poll_write(cx, from)
     }
 
@@ -187,6 +196,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Guarded<T> {
         cx: &mut Context<'_>,
         from: &[std::io::IoSlice<'_>],
     ) -> Poll<Result<usize>> {
+        self.may_stay(cx)?;
         Pin::new(&mut self.stream).poll_write_vectored(cx, from)
     }
 
@@ -195,10 +205,12 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Guarded<T> {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        self.may_stay(cx)?;
         Pin::new(&mut self.stream).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        self.may_stay(cx)?;
         Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
@@ -206,7 +218,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Guarded<T> {
 #[cfg(test)]
 mod tests {
     use axum_server::accept::DefaultAcceptor;
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     use super::*;
@@ -240,6 +252,18 @@ mod tests {
     #[tokio::test]
     async fn a_stranger_is_shown_out() {
         assert!(!lasts(false).await);
+    }
+
+    #[tokio::test]
+    async fn a_stranger_who_reads_no_answers_is_shown_out_too() {
+        let (near, _far) = tokio::io::duplex(16);
+        let place = Arc::<Places>::default().take([127, 0, 0, 1].into()).unwrap();
+        tokio::time::pause();
+        let end = Some(Box::pin(tokio::time::sleep(STRANGER)));
+        let mut stream = Guarded { stream: near, known: Known::default(), end, _place: place };
+        let written = tokio::time::timeout(STRANGER * 2, stream.write_all(&[0; 64])).await;
+        assert!(written.unwrap().is_err());
+        assert!(stream.flush().await.is_err(), "it stays over");
     }
 
     #[tokio::test]
