@@ -111,6 +111,8 @@ async fn hand(app: &Arc<App>, job: &Job) -> std::result::Result<(), Handing> {
 
 /// Puts an upload under its own name where Messages can read it.
 fn place(app: &App, upload: &str, id: &str, name: &str) -> anyhow::Result<PathBuf> {
+    // They become paths here.
+    anyhow::ensure!(is_id(upload) && is_id(id) && is_file_name(name), "its name cannot be used");
     private_folder(&app.paths.outgoing())?;
     let folder = app.paths.outgoing().join(id);
     private_folder(&folder)?;

@@ -12,6 +12,7 @@ use tokio::sync::Semaphore;
 
 use crate::app::{App, Result};
 use crate::chatdb::AttachmentFile;
+use crate::config::private_folder;
 use crate::driver::Refusal;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -105,42 +106,48 @@ fn change(mime: &str, form: Form, size: Option<u32>) -> Option<Change> {
     }
 }
 
+/// The longest one conversion may take.
+const CONVERSION: Duration = Duration::from_secs(60);
+
 async fn convert(from: &Path, to: &Path, change: Change) -> Result<()> {
     let failed = || Refusal::new(ErrorCode::Failed, "the file could not be converted");
     let _turn = CONVERTING.acquire().await.map_err(|_| failed())?;
     // Under another name until it is whole. The program goes by the extension.
-    let work = uuid::Uuid::new_v4();
-    let half = to.with_file_name(format!("{work}.{}", change.extension()));
-    // A copy in the one folder the converter may use. Its name does not show in the list of processes,
-    // which every account of the Mac can read. On APFS it takes no time and no space.
-    let mut copy = to.with_file_name(format!("{work}-original"));
+    // A folder for this file alone, so that a converter sees no other. The names do not show in the list of
+    // processes, which every account of the Mac can read. On APFS the copy takes no time and no space.
+    let work = to.with_file_name(format!("{}.work", uuid::Uuid::new_v4()));
+    private_folder(&work).map_err(|_| failed())?;
+    let (mut copy, half) = (work.join("original"), work.join("converted").with_extension(change.extension()));
     if let Some(extension) = from.extension() {
         copy.set_extension(extension);
     }
-    let converted = match tokio::fs::copy(from, &copy).await {
-        Ok(_) => run(&copy, &half, change).await,
-        Err(_) => false,
-    };
-    let _ = tokio::fs::remove_file(&copy).await;
-    if converted && tokio::fs::rename(&half, to).await.is_ok() {
-        return Ok(());
-    }
-    let _ = tokio::fs::remove_file(&half).await;
-    Err(failed())
+    let converted = tokio::fs::copy(from, &copy).await.is_ok()
+        && run(&copy, &half, change).await
+        // What a converter leaves there is its own doing, and only a file is wanted.
+        && tokio::fs::symlink_metadata(&half).await.is_ok_and(|data| data.is_file())
+        && tokio::fs::rename(&half, to).await.is_ok();
+    let _ = tokio::fs::remove_dir_all(&work).await;
+    if converted { Ok(()) } else { Err(failed()) }
 }
 
 /// The files come from strangers and Petrel can read everything of the owner's, so what opens them gets
 /// neither the network nor anything in the home directory outside the folder it works in. sips fails when it
-/// cannot write temporary files.
+/// cannot write a file right in the temporary folder. What else Apple's decoders use of the system is not
+/// documented and changes with it, so that part is not closed.
 fn sandboxed(program: &str, folder: &Path) -> Option<Command> {
     let quoted = |path: &Path| Some(format!("{:?}", path.to_str()?));
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let home = std::env::var_os("HOME").map(PathBuf::from)?.canonicalize().ok()?;
+    let folder = folder.canonicalize().ok()?;
     let temporary = std::env::temp_dir().canonicalize().ok()?;
-    let (home, folder, temporary) = (quoted(&home)?, quoted(folder)?, quoted(&temporary)?);
+    let temporary = temporary.to_str()?.replace('.', "[.]").replace('+', "[+]");
+    // The folder with Petrel's own data can be outside the home directory.
+    let data = folder.parent()?.parent()?;
+    let (home, data, folder) = (quoted(&home)?, quoted(data)?, quoted(&folder)?);
     let rules = format!(
         "(version 1)(allow default)(deny network*)(deny appleevent-send)(deny process-fork)(deny file-write*)\
-         (deny file-read* (subpath {home}))(allow file-read* file-write* (subpath {folder}))\
-         (allow file-write* (subpath {temporary}) (literal \"/dev/null\"))(allow file-read-metadata)"
+         (deny file-read* (subpath {home}) (subpath {data}))(allow file-read-metadata)\
+         (allow file-write* (regex #\"^{temporary}/[^/]+$\") (literal \"/dev/null\"))\
+         (allow file-read* file-write* (subpath {folder}))"
     );
     let mut command = Command::new("/usr/bin/sandbox-exec");
     command.arg("-p").arg(rules).arg(program);
@@ -165,17 +172,25 @@ async fn run(from: &Path, to: &Path, change: Change) -> bool {
             command.args(["-f", "m4af", "-d", "aac"]).arg(from).arg(to);
         }
     }
-    let output = tokio::time::timeout(Duration::from_secs(60), command.kill_on_drop(true).output()).await;
+    let output = tokio::time::timeout(CONVERSION, command.kill_on_drop(true).output()).await;
     matches!(&output, Ok(Ok(output)) if output.status.success())
 }
 
-/// Removes the oldest converted files when there is more than `limit` bytes of them.
+/// Removes the oldest converted files when there is more than `limit` bytes of them, and the folders of
+/// conversions that were cut off.
 pub fn trim(folder: &Path, limit: u64) {
     let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
     let mut files: Vec<_> = entries
         .filter_map(|entry| {
             let data = entry.metadata().ok()?;
-            Some((data.modified().ok()?, data.len(), entry.path()))
+            let modified = data.modified().ok()?;
+            if data.is_dir() {
+                if modified.elapsed().is_ok_and(|age| age > CONVERSION * 2) {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+                return None;
+            }
+            Some((modified, data.len(), entry.path()))
         })
         .collect();
     files.sort();
@@ -221,19 +236,20 @@ mod tests {
     #[tokio::test]
     async fn a_picture_is_converted_in_the_sandbox_and_leaves_nothing_behind() {
         let dir = std::env::temp_dir().join(format!("petrel-test-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("cache")).unwrap();
         let picture = Path::new("/System/Library/CoreServices/DefaultDesktop.heic");
-        let made = dir.join("made.jpg");
+        let made = dir.join("cache/made.jpg");
         convert(picture, &made, Change::Picture(Format::Jpeg, Some(64))).await.unwrap();
         assert!(std::fs::read(&made).unwrap().starts_with(&[0xff, 0xd8]));
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(dir.join("cache")).unwrap().count(), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn a_converter_cannot_read_the_home_directory() {
-        let folder = std::env::temp_dir();
+        let folder = std::env::temp_dir().join(format!("petrel-test-{}/cache/work", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).unwrap();
         let home = std::env::var("HOME").unwrap();
         let output = sandboxed("/bin/ls", &folder).unwrap().arg(home).output().await.unwrap();
         assert!(!output.status.success());

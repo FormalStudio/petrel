@@ -311,7 +311,10 @@ Everything of Petrel's is in `~/Library/Application Support/Petrel`: `config.tom
 deleted after a day.
 
 Pictures and sounds from others are converted by Apple's `sips` and `afconvert` in a sandbox: no network, and
-nothing of the home directory but the folder with the converted files.
+nothing of the home directory or of Petrel's folder but a copy of that one file.
+
+A connection on which nobody shows the token ends after 30 seconds, and one address can have 128 of the 256
+there are at most.
 
 | Permission | For | Without it |
 | --- | --- | --- |

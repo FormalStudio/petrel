@@ -160,9 +160,7 @@ async fn serve(paths: Paths) -> Result<()> {
 
     let address = config.listen.unwrap_or(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port(&config))));
     tracing::info!(%address, version = env!("CARGO_PKG_VERSION"), "listening");
-    let mut server = axum_server::bind_rustls(address, tls)
-        .first_request_timeout(PATIENCE)
-        .map(|tls| doors::Doors::new(tls, doors::CONNECTIONS));
+    let mut server = axum_server::bind_rustls(address, tls).first_request_timeout(PATIENCE).map(doors::Doors::new);
     let http = server.http_builder();
     http.http1().header_read_timeout(IDLE);
     // Finds out when the other end is gone without a word.

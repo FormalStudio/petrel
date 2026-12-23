@@ -204,6 +204,13 @@ async fn sends_are_checked_and_answered_once() {
         assert!(matches!(send.state, SendState::Failed { reached: Reached::No, .. }), "{send:?}");
     }
     assert_eq!(server.refused("POST", &path, json!({"id": "a", "text": "y"})).await, ErrorCode::Conflict);
+    // An id that is known does not let through what is never valid.
+    for upload in ["../token", "/etc/hosts"] {
+        let message = json!({"id": "a", "upload": upload, "name": "x.png"});
+        assert_eq!(server.refused("POST", &path, message).await, ErrorCode::NotFound);
+    }
+    let message = json!({"id": "a", "upload": "u", "name": "../x.png"});
+    assert_eq!(server.refused("POST", &path, message).await, ErrorCode::Invalid);
     let past = json!({"id": "s", "chat": DM, "text": "x", "at": 5});
     assert_eq!(server.refused("POST", "/scheduled", past).await, ErrorCode::Invalid);
 }

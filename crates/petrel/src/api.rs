@@ -25,6 +25,7 @@ use tower_http::services::ServeFile;
 
 use crate::app::{App, Result, until};
 use crate::chatdb::{ChatDb, PAGE, Search};
+use crate::doors::Known;
 use crate::driver::{Action, Refusal};
 use crate::journal::{Accepted, Order, now};
 use crate::media::{self, Form};
@@ -136,6 +137,9 @@ async fn authorize(State(app): Shared, request: Request, next: Next) -> Response
     let given = given.and_then(|value| value.strip_prefix("Bearer ")).unwrap_or_default();
     if !bool::from(given.as_bytes().ct_eq(app.token.as_bytes())) {
         return Refusal::new(ErrorCode::Unauthorized, "the token is missing or wrong").into_response();
+    }
+    if let Some(known) = request.extensions().get::<Known>() {
+        known.set();
     }
     let mut response = next.run(request).await;
     // Attachments come from other people, and must never run as a page of this server.
@@ -360,6 +364,15 @@ async fn upload(State(app): Shared, Path(id): Path<String>, body: Body) -> Resul
 }
 
 async fn send(State(app): Shared, Path(chat): Path<String>, Json(message): Json<NewMessage>) -> Result<Response> {
+    match (&message.text, &message.upload) {
+        (Some(text), None) => check_text(text)?,
+        (None, Some(upload)) if !is_id(upload) => return Err(missing("upload")),
+        (None, Some(_)) if !message.name.as_deref().is_some_and(is_file_name) => {
+            return Err(invalid("the file has no name that can be used"));
+        }
+        (None, Some(_)) => {}
+        _ => return Err(invalid("a message has either text or an upload")),
+    }
     // A repeat gets the answer of the first one, whatever has changed since.
     if app.journal.send(&message.id)?.is_none() {
         can_send(&app, &chat, &message).await?;
@@ -368,25 +381,18 @@ async fn send(State(app): Shared, Path(chat): Path<String>, Json(message): Json<
     accept(&app, &id, Order::Chat { chat, message }).await
 }
 
+/// What can be different the next time.
 async fn can_send(app: &Arc<App>, chat: &str, message: &NewMessage) -> Result<()> {
-    match (&message.text, &message.upload) {
-        (Some(text), None) => {
-            check_text(text)?;
-            app.need(if message.reply_to.is_some() { Feature::Reply } else { Feature::SendText })?;
+    if let Some(upload) = &message.upload {
+        app.need(Feature::SendFile)?;
+        if message.reply_to.is_some() {
+            return Err(Refusal::new(ErrorCode::Unavailable, "a file cannot be sent as a reply"));
         }
-        (None, Some(upload)) => {
-            app.need(Feature::SendFile)?;
-            if message.reply_to.is_some() {
-                return Err(Refusal::new(ErrorCode::Unavailable, "a file cannot be sent as a reply"));
-            }
-            if !message.name.as_deref().is_some_and(is_file_name) {
-                return Err(invalid("the file has no name that can be used"));
-            }
-            if !is_id(upload) || !app.paths.uploads().join(upload).is_file() {
-                return Err(missing("upload"));
-            }
+        if !app.paths.uploads().join(upload).is_file() {
+            return Err(missing("upload"));
         }
-        _ => return Err(invalid("a message has either text or an upload")),
+    } else {
+        app.need(if message.reply_to.is_some() { Feature::Reply } else { Feature::SendText })?;
     }
     find_chat(app, chat.to_owned()).await.map(drop)
 }

@@ -1463,6 +1463,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "tower-http 0.7.1",
+ "tower-service",
  "tracing",
  "tracing-subscriber",
  "uuid",
