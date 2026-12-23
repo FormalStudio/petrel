@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use petrel_proto::{Chat, ErrorCode, Feature, Message, Part, ReactionKind, Run};
 
-use super::fake::{Conversation, FakeMac, MenuOf, State, line};
+use super::fake::{Conversation, FakeMac, MenuOf, Picker, Sheet, State, line};
 use super::messages::Messages;
 use super::system::{Key, System};
 use super::{Action, Driver, FEATURES, Refusal};
@@ -223,11 +223,17 @@ fn starts_a_new_chat_with_exactly_the_people_asked_for() {
 #[test]
 fn changes_a_group() {
     let group = || chat(GROUP);
-    assert_eq!(desk().does(&Action::Rename { chat: group(), name: "Trip 2".into() }), ["name Trip 2"]);
+    assert_eq!(
+        desk().does(&Action::Rename { chat: group(), name: "Trip 2".into() }),
+        [format!("name Trip 2 on {GROUP}")]
+    );
     let address = || "new@example.com".to_owned();
-    assert_eq!(desk().does(&Action::AddMember { chat: group(), address: address() }), ["add new@example.com"]);
+    assert_eq!(
+        desk().does(&Action::AddMember { chat: group(), address: address() }),
+        [format!("add new@example.com to {GROUP}")]
+    );
     let remove = |address: &str| Action::RemoveMember { chat: group(), address: address.into() };
-    assert_eq!(desk().does(&remove("+34600000001")), ["Remove +34600000001"]);
+    assert_eq!(desk().does(&remove("+34600000001")), [format!("Remove +34600000001 from {GROUP}")]);
     desk().refuses(&remove("other@example.com"), ErrorCode::NotFound);
     assert_eq!(desk().does(&Action::Leave { chat: group() }), [format!("Leave {GROUP}")]);
     for explains in [false, true] {
@@ -287,7 +293,7 @@ fn leaves_messages_alone_while_somebody_uses_it() {
         |state| state.editing = Some(("H1".into(), "hello".into())),
         |state| state.addressing = Some(vec!["a@example.com".into()]),
         |state| state.windows = 2,
-        |state| state.picker = Some(super::fake::Picker::default()),
+        |state| state.picker = Some(Picker::default()),
     ];
     for (which, using) in uses.into_iter().enumerate() {
         for action in all() {
@@ -421,4 +427,232 @@ fn says_that_it_needs_a_mac() {
     let mut driver = super::open();
     assert!(driver.features().iter().all(|state| !state.available && state.reason.is_some()));
     assert_eq!(driver.perform(&love()).unwrap_err().code, ErrorCode::Unavailable);
+}
+
+/// Another group to go wrong with.
+const OTHER: &str = "any;+;chat2";
+
+fn lagging(millis: u64) -> Desk {
+    let desk = desk();
+    let other = Conversation {
+        guid: OTHER.into(),
+        name: "Work".into(),
+        members: ["ana@example.com", "eva@example.com", "+34600000001"].map(str::to_owned).to_vec(),
+        lines: vec![line("W1", "tomorrow", "09:00", false)],
+        ..Conversation::default()
+    };
+    desk.state().chats.push(other);
+    desk.state().show(OTHER);
+    desk.state().view_takes = Duration::from_millis(millis);
+    desk
+}
+
+#[test]
+fn acts_only_in_the_chat_it_was_asked_to_while_the_window_lags() {
+    for millis in [0, 200, 500, 700, 1000, 1500, 3000, 6000] {
+        for action in all() {
+            let mut desk = lagging(millis);
+            let done = desk.perform(&action);
+            let state = desk.state();
+            let wrong = |entry: &String| entry.contains(OTHER);
+            assert!(!state.log.iter().any(wrong), "{millis}: {:?}", state.log);
+            assert_eq!(state.chats[3].draft, "", "{millis}: {action:?}");
+            assert!(done.is_ok() || state.log.iter().all(|entry| entry.starts_with("link ")), "{millis}: {done:?}");
+            assert!(done.is_ok() || millis > 1000, "{millis}: {done:?}");
+        }
+    }
+}
+
+#[test]
+fn does_not_take_the_same_last_message_in_another_chat_for_proof() {
+    for millis in [700, 6000] {
+        for action in &all()[8..] {
+            let mut desk = lagging(millis);
+            desk.state().chats[3].lines[0] = line("W1", "where to?", "10:00", false);
+            let done = desk.perform(action);
+            assert!(!desk.state().log.iter().any(|entry| entry.contains(OTHER)), "{millis}: {:?}", desk.state().log);
+            assert_eq!(done.is_ok(), millis == 700, "{done:?}");
+        }
+    }
+}
+
+#[test]
+fn survives_a_menu_that_closes_by_itself() {
+    for lasts in 1..12 {
+        for action in all() {
+            let mut desk = desk();
+            desk.state().menu_lasts = Some(lasts);
+            if let Err(refusal) = desk.perform(&action) {
+                assert!(desk.done().is_empty() || refusal.acted, "{lasts}: {refusal:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn leaves_what_somebody_else_opened() {
+    let opens: [fn(&mut State); 4] = [
+        |state| state.editing = Some(("A2".into(), "half an edit".into())),
+        |state| state.opens_sheet(Sheet::Name { text: "half a name".into(), noticed: true }),
+        |state| (state.menu, state.opened) = (Some(MenuOf::Title), state.opened + 1),
+        |state| state.picker = Some(Picker { query: "fire".into(), ..Picker::default() }),
+    ];
+    let mut seen = [0; 4];
+    for (which, opens) in opens.into_iter().enumerate() {
+        for action in all() {
+            for after in (300..2000).step_by(100) {
+                let mut desk = desk();
+                desk.state().after(Duration::from_millis(after), move |state| {
+                    let free = state.menu.is_none() && state.sheet.is_none() && state.picker.is_none();
+                    if free && state.editing.is_none() && state.addressing.is_none() {
+                        opens(state);
+                        state.in_front = true;
+                        state.log.push("somebody".into());
+                    }
+                });
+                let _ = desk.perform(&action);
+                let state = desk.state();
+                let Some(came) = state.log.iter().position(|entry| entry == "somebody") else { continue };
+                // A link that was on its way already cannot be called back. None is opened after that.
+                let links = state.log[came..].iter().filter(|entry| entry.starts_with("link ")).count();
+                assert!(links <= 1 && (links == 0 || state.log[came + 1].starts_with("link ")));
+                if links == 1 {
+                    continue;
+                }
+                seen[which] += 1;
+                let kept =
+                    [state.editing.is_some(), state.sheet.is_some(), state.menu.is_some(), state.picker.is_some()];
+                assert!(kept[which], "{which} at {after}: {action:?} {:?}", state.log);
+            }
+        }
+    }
+    assert!(seen.iter().all(|seen| *seen > 20), "{seen:?}");
+}
+
+fn typing(typing: bool) -> Action {
+    Action::Typing { chat: chat(ANA), typing }
+}
+
+impl Desk {
+    /// Lets time pass as the driver's thread does.
+    fn rest(&mut self, time: Duration) {
+        let end = self.mac.now() + time;
+        while self.mac.now() < end {
+            let start = self.mac.now();
+            let next = self.driver.idle();
+            assert!(self.mac.now() - start < Duration::from_secs(15));
+            self.state().stop = Duration::MAX;
+            self.mac.sleep(next.unwrap_or(time).min(Duration::from_secs(1)));
+        }
+    }
+
+    fn typed(&self) -> bool {
+        self.state().chats.iter().any(|chat| !chat.draft.is_empty())
+    }
+}
+
+#[test]
+fn ends_typing_when_nobody_asks_for_it_again() {
+    let mut desk = desk();
+    assert_eq!(desk.perform(&typing(true)), Ok(()));
+    desk.rest(Duration::from_secs(20));
+    assert_eq!(desk.perform(&typing(true)), Ok(()));
+    desk.rest(Duration::from_secs(20));
+    assert!(desk.typed());
+    desk.rest(Duration::from_secs(15));
+    assert!(!desk.typed());
+    assert_eq!(desk.state().open, HOME);
+}
+
+#[test]
+fn takes_the_space_out_once_the_owner_is_gone() {
+    let mut desk = desk();
+    assert_eq!(desk.perform(&typing(true)), Ok(()));
+    desk.state().in_front = true;
+    let _ = desk.perform(&typing(false));
+    desk.rest(Duration::from_secs(60));
+    assert!(desk.typed() && desk.state().open == ANA);
+    desk.state().in_front = false;
+    desk.rest(Duration::from_secs(120));
+    assert!(!desk.typed());
+    assert_eq!(desk.state().open, HOME);
+}
+
+#[test]
+fn takes_the_space_out_of_a_chat_the_owner_left() {
+    let mut desk = desk();
+    assert_eq!(desk.perform(&typing(true)), Ok(()));
+    desk.state().show(GROUP);
+    assert_eq!(desk.perform(&typing(false)), Ok(()));
+    desk.rest(Duration::from_secs(120));
+    assert!(!desk.typed());
+    assert_eq!(desk.state().open, GROUP);
+}
+
+#[test]
+fn takes_the_space_out_that_came_late() {
+    let mut desk = desk();
+    desk.state().writes_late = Some(Duration::from_millis(1500));
+    assert!(desk.perform(&typing(true)).unwrap_err().acted);
+    desk.state().writes_late = None;
+    desk.rest(Duration::from_secs(120));
+    assert!(!desk.typed());
+    assert_eq!(desk.state().open, HOME);
+}
+
+#[test]
+fn keeps_what_the_owner_writes_after_the_space() {
+    let mut desk = desk();
+    assert_eq!(desk.perform(&typing(true)), Ok(()));
+    desk.state().chats[1].draft = " unfinished".into();
+    assert_eq!(desk.perform(&typing(false)), Ok(()));
+    desk.rest(Duration::from_secs(120));
+    assert_eq!(desk.state().chats[1].draft, " unfinished");
+}
+
+#[test]
+fn takes_back_a_text_that_messages_wrote_differently() {
+    let mut desk = desk();
+    desk.state().rewrites = |text| text.replace("...", "…");
+    let action = Action::Reply { message: hers(), part: 0, text: "well...".into() };
+    desk.refuses(&action, ErrorCode::Failed);
+    assert!(!desk.typed());
+}
+
+#[test]
+fn writes_line_breaks_as_messages_has_them() {
+    let action = Action::Reply { message: hers(), part: 0, text: "one\r\ntwo\rthree".into() };
+    assert_eq!(desk().does(&action), [format!("send one\ntwo\nthree to {ANA} under A1")]);
+}
+
+#[test]
+fn says_that_it_may_be_done_when_messages_does_not_ask() {
+    for action in &all()[10..] {
+        let mut desk = desk();
+        desk.state().asks = false;
+        if let Err(refusal) = desk.perform(action) {
+            assert!(refusal.acted && desk.done().len() == 1, "{refusal:?}");
+        }
+        assert_eq!(desk.done().len(), 1);
+    }
+}
+
+#[test]
+fn does_not_write_to_a_chat_that_was_there_already() {
+    let mut desk = desk();
+    desk.state().knows_addresses = true;
+    desk.refuses(&compose(&["ana@example.com"]), ErrorCode::Ambiguous);
+    assert_eq!(desk.state().open, HOME);
+}
+
+#[test]
+fn needs_the_row_of_a_chat_only_for_what_is_done_to_the_row() {
+    for action in all() {
+        let mut desk = desk();
+        desk.state().shows_rows = false;
+        match action {
+            Action::MarkRead { .. } | Action::Delete { .. } => desk.refuses(&action, ErrorCode::Failed),
+            _ => assert_eq!(desk.perform(&action), Ok(())),
+        }
+    }
 }

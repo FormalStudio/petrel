@@ -1,6 +1,8 @@
 //! Works the Messages window through the Accessibility API, for what Messages does not let scripts do.
 //! `docs/spec.md` has its rules.
 
+use std::time::Duration;
+
 use petrel_proto::{Chat, ErrorCode, Feature, FeatureState, Message, ReactionKind};
 
 #[cfg(test)]
@@ -157,4 +159,9 @@ pub trait Driver {
 
     /// Returns when the last button was pressed. The caller then looks for the result in chat.db.
     fn perform(&mut self, action: &Action) -> Result<(), Refusal>;
+
+    /// Gives it time for what it left to do, between two actions. Says how soon it needs that again.
+    fn idle(&mut self) -> Option<Duration> {
+        None
+    }
 }
