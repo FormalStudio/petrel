@@ -1,11 +1,11 @@
 //! Tries every action of the driver in Messages on this Mac, and looks for its result in chat.db.
 //!
-//!     cargo run -p petrel --example driver-check -- <address> [<address> <address>] [step…]
+//!     cargo run -p petrel --example driver-check -- <address> <address> <address> [step…]
 //!
-//! It only works in the owner's conversation with himself: each address has to be one that Messages
-//! has as his own. The steps for groups take three of them, for a group of nobody else, which they
-//! make and delete. Without steps it takes all of them in order. `in-group` before other steps takes
-//! those for messages in that group.
+//! Each address has to be one that Messages has as its owner's own. The steps make a group of nobody
+//! else, work in that and delete it. Without steps it takes all of them in order. `own-chat` before
+//! other steps takes those in the owner's conversation with the first address, which is all they need
+//! then.
 
 #[allow(dead_code)]
 #[path = "../src/chatdb/mod.rs"]
@@ -28,9 +28,9 @@ const NAME: &str = "Petrel driver check";
 /// How long chat.db may take to have the result.
 const RESULT: Duration = Duration::from_secs(10);
 
-const STEPS: [&str; 23] = [
+const STEPS: [&str; 22] = [
+    "group",
     "refusals",
-    "compose",
     "react",
     "unreact",
     "emoji",
@@ -43,8 +43,7 @@ const STEPS: [&str; 23] = [
     "unread",
     "read",
     "typing",
-    "group",
-    "group-reply",
+    "typing-expires",
     "rename",
     "add",
     "remove",
@@ -57,7 +56,7 @@ const STEPS: [&str; 23] = [
 fn main() -> Result<()> {
     let (own, mut steps): (Vec<_>, Vec<_>) =
         std::env::args().skip(1).partition(|word| word.contains('@') || word.starts_with('+'));
-    ensure!(!own.is_empty(), "driver-check <address> [<address> <address>] [step…]");
+    ensure!(!own.is_empty(), "driver-check <address> <address> <address> [step…]");
     let home = PathBuf::from(std::env::var_os("HOME").context("there is no home")?);
     let aliases = aliases(&home)?;
     ensure!(
@@ -65,11 +64,11 @@ fn main() -> Result<()> {
         "Messages does not have those addresses as its owner's"
     );
     if steps.is_empty() {
-        steps = STEPS[..if own.len() < 3 { 14 } else { STEPS.len() }].iter().map(ToString::to_string).collect();
+        steps = STEPS.map(str::to_owned).to_vec();
     }
     let db = ChatDb::open(&home.join("Library/Messages/chat.db"), &home)?;
-    let in_group = steps.first().is_some_and(|step| step == "in-group");
-    if in_group {
+    let in_group = steps.first().is_none_or(|step| step != "own-chat");
+    if !in_group {
         steps.remove(0);
     }
     let mut check = Check { driver: Box::new(driver::open()), db, own, in_group };
@@ -140,13 +139,6 @@ impl Check {
                 let theirs = Message { from_me: false, ..message };
                 self.refused(&Action::Unsend { message: theirs, part: 0 }, ErrorCode::Invalid)
             }
-            "compose" => {
-                let before = self.db.last_row()?;
-                ensure!(!self.in_group, "this writes to one address");
-                let chat = self.own_chat()?.guid;
-                self.perform(&Action::Compose { addresses: vec![self.own[0].clone()], text: text() })?;
-                self.result(|check| Ok(!check.db.sent_after(Some(&chat), before)?.is_empty()))
-            }
             "react" | "unreact" => {
                 let (message, on) = (self.message()?, step == "react");
                 self.perform(&react(message.clone(), ReactionKind::Love, None, on))?;
@@ -179,7 +171,9 @@ impl Check {
             "read" | "unread" => {
                 let chat = self.own_chat()?;
                 self.perform(&Action::MarkRead { chat: chat.clone(), read: step == "read" })?;
-                // Messages passes over a chat in which nobody else wrote anything.
+                if step == "unread" && self.in_group {
+                    return Ok("done, and Messages passes over a chat in which nobody else wrote anything".into());
+                }
                 self.result(|check| {
                     Ok(check.db.chat(&chat.guid)?.is_some_and(|chat| (chat.unread == 0) == (step == "read")))
                 })
@@ -191,16 +185,20 @@ impl Check {
                 self.perform(&Action::Typing { chat, typing: false })?;
                 Ok("done, and only the other side shows it".into())
             }
+            "typing-expires" => {
+                self.perform(&Action::Typing { chat: self.own_chat()?, typing: true })?;
+                let start = Instant::now();
+                while let Some(next) = self.driver.idle() {
+                    ensure!(start.elapsed() < Duration::from_secs(50), "it does not end");
+                    thread::sleep(next.min(Duration::from_secs(1)));
+                }
+                Ok(format!("ended by itself after {:.0} s", start.elapsed().as_secs_f32()))
+            }
             "group" | "group-again" => {
                 let [_, second, third] = self.own.as_slice() else { bail!("this takes three addresses") };
                 let addresses = vec![second.clone(), third.clone()];
                 self.perform(&Action::Compose { addresses, text: text() })?;
                 self.result(|check| Ok(check.group().is_ok()))
-            }
-            "group-reply" => {
-                let (message, before) = (self.message_in(&self.group()?)?, self.db.last_row()?);
-                self.perform(&Action::Reply { message: message.clone(), part: 0, text: text() })?;
-                self.replied(&message, before)
             }
             "rename" => {
                 let chat = self.group()?;

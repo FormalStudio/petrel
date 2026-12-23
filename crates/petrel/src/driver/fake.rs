@@ -57,8 +57,11 @@ type Hook = Option<Work>;
 
 pub struct State {
     pub chats: Vec<Conversation>,
-    /// The guid of the open chat.
+    /// The guid of the open chat, as the preferences and the list have it.
     pub open: String,
+    /// The chat whose conversation is in the window. It follows later.
+    pub view: String,
+    pub view_takes: Duration,
     pub addressing: Option<Vec<String>>,
     pub menu: Option<MenuOf>,
     pub sheet: Option<Sheet>,
@@ -82,12 +85,26 @@ pub struct State {
     /// The chat links open, when it is not the one they are for.
     pub link_opens: Option<String>,
     pub ignores_links: bool,
+    /// Whether the row of the open chat is in the part of the list that is in view.
+    pub shows_rows: bool,
+    /// Whether a link for a single address opens the chat there is with it.
+    pub knows_addresses: bool,
     pub opens_menus: bool,
     pub takes_text: bool,
     pub sends: bool,
     pub asks_tone: bool,
     /// Whether it says where deleted messages go.
     pub explains: bool,
+    /// Whether it asks before it removes, leaves or deletes.
+    pub asks: bool,
+    /// What becomes of a text that is written.
+    pub rewrites: fn(&str) -> String,
+    /// How much later than its answer, which is that it failed, a text gets into the field.
+    pub writes_late: Option<Duration>,
+    /// After how many looks at it the menu closes by itself.
+    pub menu_lasts: Option<usize>,
+    /// Counts what was opened, by whomever: no two menus or sheets are the same.
+    pub opened: u32,
     pub missing: HashSet<String>,
     pub after_menu: Hook,
     pub after_write: Hook,
@@ -102,8 +119,26 @@ pub struct State {
 
 impl State {
     pub fn chat(&mut self) -> &mut Conversation {
-        let open = self.open.clone();
-        self.chats.iter_mut().find(|chat| chat.guid == open).unwrap()
+        let view = self.view.clone();
+        self.chats.iter_mut().find(|chat| chat.guid == view).unwrap()
+    }
+
+    pub fn after(&mut self, time: Duration, work: impl FnOnce(&mut Self) + 'static) {
+        self.later.push((self.clock + time, Box::new(work)));
+    }
+
+    pub fn opens_sheet(&mut self, sheet: Sheet) {
+        self.opened += 1;
+        self.sheet = Some(sheet);
+    }
+
+    /// Gone from the menu or the details of the group, unless it asks first.
+    fn asks(&mut self, button: &'static str, about: String) {
+        if self.asks {
+            self.opens_sheet(Sheet::Ask { button, about });
+        } else {
+            self.log.push(format!("{button} {about}"));
+        }
     }
 
     fn line(&self, guid: &str) -> Option<&Line> {
@@ -112,10 +147,27 @@ impl State {
 
     pub fn show(&mut self, chat: &str) {
         if self.open != chat || self.addressing.is_some() {
-            (self.menu, self.thread, self.editing, self.marked) = (None, None, None, None);
-            (self.addressing, self.details) = (None, false);
+            self.addressing = None;
             self.open = chat.into();
+            let chat = chat.to_owned();
+            let turn = move |state: &mut Self| {
+                if state.open == chat && state.view != chat {
+                    (state.menu, state.thread, state.editing, state.marked) = (None, None, None, None);
+                    state.details = false;
+                    state.view = chat;
+                }
+            };
+            if self.view_takes.is_zero() { turn(self) } else { self.after(self.view_takes, turn) }
         }
+    }
+
+    fn mark(&mut self, message: String) {
+        self.marked = Some(message.clone());
+        self.after(Duration::from_secs(2), move |state| {
+            if state.marked.as_ref() == Some(&message) {
+                state.marked = None;
+            }
+        });
     }
 
     pub fn is_clean(&self) -> bool {
@@ -134,7 +186,8 @@ impl State {
         let value = value.replace("%3A", ":").replace("%2F", "/").replace("%40", "@").replace("%2B", "+");
         let value = value.replace("%2C", ",");
         self.log.push(format!("link {name}"));
-        if name == "addresses" {
+        let known = self.chats.iter().find(|chat| self.knows_addresses && chat.guid.ends_with(&format!(";{value}")));
+        if name == "addresses" && known.is_none() {
             self.addressing = Some(value.split(',').map(str::to_owned).collect());
             return;
         }
@@ -145,7 +198,13 @@ impl State {
         });
         if let Some(chat) = self.link_opens.clone().or(found.map(|chat| chat.guid.clone())) {
             self.show(&chat);
-            self.marked = message;
+            if let Some(message) = message {
+                if self.view_takes.is_zero() {
+                    self.mark(message);
+                } else {
+                    self.after(self.view_takes, move |state| state.mark(message));
+                }
+            }
         }
     }
 
@@ -167,7 +226,7 @@ impl State {
             (Some(_), _) => {}
             (None, Key::Return) if self.sends => {
                 let text = std::mem::take(&mut self.chat().draft);
-                let to = self.addressing.take().map_or(self.open.clone(), |addresses| addresses.join("+"));
+                let to = self.addressing.take().map_or(self.view.clone(), |addresses| addresses.join("+"));
                 let thread = self.thread.as_ref().map(|guid| format!(" under {guid}")).unwrap_or_default();
                 self.log.push(format!("send {text} to {to}{thread}"));
             }
@@ -190,10 +249,12 @@ impl State {
             }
             (MenuOf::Message(_), "add_emoji_as_tapback") => self.picker = Some(Picker::default()),
             (MenuOf::Title, "edit_name_&_photo") => {
-                self.sheet = Some(Sheet::Name { text: self.chat().name.clone(), noticed: false });
+                let text = self.chat().name.clone();
+                self.opens_sheet(Sheet::Name { text, noticed: false });
             }
             (MenuOf::Person(address), "Remove from Group") => {
-                self.sheet = Some(Sheet::Ask { button: "Remove", about: address });
+                let about = format!("{address} from {}", self.view);
+                self.asks("Remove", about);
             }
             (MenuOf::Message(guid), item) => self.log.push(format!("{item} {guid}")),
             (_, item) => self.log.push(item.into()),
@@ -239,9 +300,9 @@ pub enum Id {
     /// The field of a chat. One that was left can still be written to, and nothing of it gets there.
     Field(String),
     Token(String),
-    Menu,
+    Menu(u32),
     Item(String),
-    Sheet,
+    Sheet(u32),
     SheetField,
     SheetToken(String),
     SheetButton(&'static str),
@@ -284,7 +345,7 @@ impl FakeElement {
                 parts.extend(state.addressing.clone().unwrap_or_default().into_iter().map(Id::Token));
                 parts.push(Id::Transcript);
                 if state.sheet.is_none() {
-                    parts.push(Id::Field(state.open.clone()));
+                    parts.push(Id::Field(state.view.clone()));
                 }
                 if state.editing.is_some() {
                     parts.extend([Id::Button("Cancel edit"), Id::Button("Send edit")]);
@@ -293,8 +354,8 @@ impl FakeElement {
                     parts.extend([Id::Header, Id::Button("Add"), Id::Button("Leave this Conversation")]);
                     parts.extend(state.chat().members.clone().into_iter().map(Id::Person));
                 }
-                parts.extend(state.sheet.is_some().then_some(Id::Sheet));
-                parts.extend(state.menu.is_some().then_some(Id::Menu));
+                parts.extend(state.sheet.is_some().then_some(Id::Sheet(state.opened)));
+                parts.extend(state.menu.is_some().then_some(Id::Menu(state.opened)));
                 parts
             }
             Id::List => state.chats.iter().map(|chat| Id::Row(chat.guid.clone())).collect(),
@@ -308,8 +369,19 @@ impl FakeElement {
             }
             Id::Bubble(guid) if state.editing.as_ref().is_some_and(|(edited, _)| edited == guid) => vec![Id::Editor],
             Id::Bubble(guid) => vec![Id::Text(guid.clone())],
-            Id::Menu => state.items().into_iter().map(Id::Item).collect(),
-            Id::Sheet => match state.sheet.as_ref().unwrap() {
+            Id::Menu(_) if state.menu.is_none() => vec![],
+            Id::Menu(_) => {
+                let items = state.items().into_iter().map(Id::Item).collect();
+                if let Some(lasts) = &mut state.menu_lasts {
+                    *lasts = lasts.saturating_sub(1);
+                    if *lasts == 0 {
+                        state.menu = None;
+                    }
+                }
+                items
+            }
+            Id::Sheet(_) if state.sheet.is_none() => vec![],
+            Id::Sheet(_) => match state.sheet.as_ref().unwrap() {
                 Sheet::Name { .. } => vec![Id::SheetField, Id::SheetButton("Cancel"), Id::SheetButton("Done")],
                 Sheet::Add { token, .. } => {
                     let mut parts = vec![Id::SheetField, Id::SheetButton("Cancel"), Id::SheetButton("Add")];
@@ -346,9 +418,9 @@ impl Element for FakeElement {
                 Id::Text(_) => "AXTextArea",
                 Id::Editor | Id::Field(_) | Id::SheetField | Id::Search => "AXTextField",
                 Id::Token(_) | Id::SheetToken(_) => "AXPopUpButton",
-                Id::Menu => "AXMenu",
+                Id::Menu(_) => "AXMenu",
                 Id::Item(_) => "AXMenuItem",
-                Id::Sheet => "AXSheet",
+                Id::Sheet(_) => "AXSheet",
                 Id::Popover => "AXPopover",
                 Id::Found(_) => "AXUnknown",
                 _ => "AXGroup",
@@ -424,11 +496,13 @@ impl Element for FakeElement {
         let mut state = self.read()?;
         let found = match (attribute, &self.id) {
             ("AXChildren", _) => self.children_of(&mut state),
-            ("AXSelectedChildren", Id::List) if state.addressing.is_none() => vec![Id::Row(state.open.clone())],
+            ("AXSelectedChildren", Id::List) if state.addressing.is_none() && state.shows_rows => {
+                vec![Id::Row(state.open.clone())]
+            }
             ("AXFocusedUIElement", Id::App) => vec![match (&state.picker, &state.sheet) {
                 (Some(_), _) => Id::Search,
                 (None, Some(_)) => Id::SheetField,
-                _ => Id::Field(state.open.clone()),
+                _ => Id::Field(state.view.clone()),
             }],
             _ => vec![],
         };
@@ -468,22 +542,25 @@ impl Element for FakeElement {
                     Id::Person(address) => MenuOf::Person(address.clone()),
                     _ => MenuOf::Title,
                 };
+                state.opened += 1;
                 state.menu = state.opens_menus.then_some(menu);
                 if let Some(hook) = state.after_menu.take() {
                     hook(&mut state);
                 }
             }
-            ("AXCancel", Id::Menu) => state.menu = None,
+            ("AXCancel", Id::Menu(_)) => state.menu = None,
             ("AXCancel", Id::Dismiss) => state.thread = None,
+            ("AXPress", Id::Item(_)) if state.menu.is_none() => return false,
             ("AXPress", Id::Item(name)) => state.choose(name),
             ("AXPress", Id::Button("Send edit")) => {
                 let (guid, text) = state.editing.take().unwrap();
                 state.log.push(format!("edit {guid} to {text}"));
             }
             ("AXPress", Id::Button("Cancel edit")) => state.editing = None,
-            ("AXPress", Id::Button("Add")) => state.sheet = Some(Sheet::Add { text: String::new(), token: None }),
+            ("AXPress", Id::Button("Add")) => state.opens_sheet(Sheet::Add { text: String::new(), token: None }),
             ("AXPress", Id::Button("Leave this Conversation")) => {
-                state.sheet = Some(Sheet::Ask { button: "Leave", about: state.open.clone() });
+                let about = state.view.clone();
+                state.asks("Leave", about);
             }
             ("AXPress", Id::Button(tone)) if state.picker.is_some() => {
                 state.picker = None;
@@ -492,11 +569,17 @@ impl Element for FakeElement {
             ("AXPress", Id::SheetButton(name)) => {
                 let sheet = state.sheet.take();
                 match (*name, sheet.unwrap()) {
-                    ("Done", Sheet::Name { text, .. }) => state.log.push(format!("name {text}")),
-                    ("Add", Sheet::Add { token, .. }) => state.log.push(format!("add {}", token.unwrap())),
+                    ("Done", Sheet::Name { text, .. }) => {
+                        let group = state.view.clone();
+                        state.log.push(format!("name {text} on {group}"));
+                    }
+                    ("Add", Sheet::Add { token, .. }) => {
+                        let group = state.view.clone();
+                        state.log.push(format!("add {} to {group}", token.unwrap()));
+                    }
                     ("Delete", Sheet::Ask { about, .. }) if state.explains => {
                         state.explains = false;
-                        state.sheet = Some(Sheet::Ask { button: "OK", about });
+                        state.opens_sheet(Sheet::Ask { button: "OK", about });
                     }
                     ("Delete" | "OK", Sheet::Ask { about, .. }) => {
                         state.log.push(format!("Delete {about}"));
@@ -508,7 +591,10 @@ impl Element for FakeElement {
             }
             ("Name:Conversation Details", _) => state.details = !state.details,
             ("Name:Delete…", Id::Row(guid)) => {
-                state.sheet = Some(Sheet::Ask { button: "Delete", about: guid.clone() });
+                state.asks("Delete", guid.clone());
+                if !state.asks {
+                    state.addressing = Some(vec![]);
+                }
             }
             (name, Id::Row(guid)) if name.starts_with("Name:") => state.log.push(format!("{} {guid}", &name[5..])),
             _ => {}
@@ -522,11 +608,17 @@ impl Element for FakeElement {
             return false;
         }
         match &self.id {
-            Id::Field(guid) if state.open == *guid => {
+            Id::Field(guid) if state.view == *guid => {
                 if value == " " {
                     state.log.push(format!("typing in {guid}"));
                 }
-                state.chat().draft = value.into();
+                let (value, guid) = ((state.rewrites)(value), guid.clone());
+                if let Some(late) = state.writes_late {
+                    let chat = move |chat: &&mut Conversation| chat.guid == guid;
+                    state.after(late, move |state| state.chats.iter_mut().find(chat).unwrap().draft = value);
+                    return false;
+                }
+                state.chat().draft = value;
             }
             Id::Editor => state.editing.as_mut().unwrap().1 = value.into(),
             Id::Search => state.picker.as_mut().unwrap().query = value.into(),
@@ -555,6 +647,8 @@ impl FakeMac {
     pub fn new(chats: Vec<Conversation>) -> Self {
         let state = State {
             open: chats[0].guid.clone(),
+            view: chats[0].guid.clone(),
+            view_takes: Duration::ZERO,
             chats,
             addressing: None,
             menu: None,
@@ -577,11 +671,18 @@ impl FakeMac {
             link_takes: Duration::from_millis(250),
             link_opens: None,
             ignores_links: false,
+            shows_rows: true,
+            knows_addresses: false,
             opens_menus: true,
             takes_text: true,
             sends: true,
             asks_tone: false,
             explains: false,
+            asks: true,
+            rewrites: str::to_owned,
+            writes_late: None,
+            menu_lasts: None,
+            opened: 0,
             missing: HashSet::new(),
             after_menu: None,
             after_write: None,

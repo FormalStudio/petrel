@@ -25,6 +25,13 @@ const STEP: Duration = Duration::from_millis(100);
 const SETTLE: Duration = Duration::from_millis(300);
 /// Somebody who was in Messages this recently is taken to be there still.
 const RECENTLY: Duration = Duration::from_secs(15);
+/// How long the conversation in the window may lag behind the chat that is open.
+const LAG: Duration = Duration::from_secs(5);
+/// Typing ends by itself when nobody says again that it goes on.
+const TYPES: Duration = Duration::from_secs(30);
+/// How soon is tried again to end it, and how long that wait gets.
+const RETRY: Duration = Duration::from_secs(5);
+const RETRY_MOST: Duration = Duration::from_secs(60);
 
 const OPEN_CHAT: &str = "CKLastSelectedItemIdentifier";
 /// What the preference holds while a new message is being addressed.
@@ -39,6 +46,8 @@ const NO_CHAT: &str = "Messages did not open the conversation";
 const NO_MENU: &str = "Messages did not open the menu";
 const NOT_OFFERED: &str = "Messages does not offer that for the message";
 const NOT_ON_DISPLAY: &str = "this works only while this user's desktop is the one on the display of the Mac";
+const NOT_THIS_CHAT: &str = "the conversation could not be told apart with certainty in Messages on the Mac";
+const NOT_FINISHED: &str = "Messages on the Mac is waiting for somebody to finish something";
 const NO_TEXT: &str = "Messages did not take the text";
 
 type Done<T = ()> = Result<T, Trouble>;
@@ -56,13 +65,36 @@ fn tapback(kind: ReactionKind) -> Option<&'static str> {
     })
 }
 
+/// What an action opens on its way, and has to close when it stops halfway.
+#[derive(Clone, Copy, PartialEq)]
+enum Thing {
+    Menu,
+    Sheet,
+    Editor,
+    Picker,
+}
+
+/// The chat that shows typing: there is a space in its field.
+#[derive(Clone)]
+struct Typing {
+    chat: Chat,
+    /// The chat to come back to.
+    from: Option<String>,
+    /// When it is taken out, and how long after that it is tried again.
+    due: Duration,
+    retry: Duration,
+}
+
 pub struct Messages<S: System> {
     mac: S,
     until: Cell<Duration>,
     /// Whether the last button was pressed.
     acted: Cell<bool>,
-    /// The chat to come back to once nobody is typing in the one that is open.
-    typed_from: RefCell<Option<String>>,
+    /// What this action opened, and the element it turned out to be.
+    opened: RefCell<Vec<(Thing, Option<S::Element>)>>,
+    typing: RefCell<Option<Typing>>,
+    /// When a chat was opened whose conversation did not get into the window while that was looked at.
+    lags_since: Cell<Option<Duration>>,
 }
 
 impl<S: System> Driver for Messages<S> {
@@ -77,10 +109,7 @@ impl<S: System> Driver for Messages<S> {
     }
 
     fn perform(&mut self, action: &Action) -> Result<(), Refusal> {
-        let start = self.mac.now();
-        self.acted.set(false);
-        self.until.set(start + ACTION);
-        self.mac.stop_at(start + WHOLE);
+        self.begin();
         self.act(action).map_err(|trouble| {
             let mut refusal = match trouble {
                 Trouble::Refused(refusal) => refusal,
@@ -90,11 +119,36 @@ impl<S: System> Driver for Messages<S> {
             refusal
         })
     }
+
+    fn idle(&mut self) -> Option<Duration> {
+        let due = self.typing.borrow().as_ref()?.due;
+        if self.mac.now() >= due {
+            self.begin();
+            self.try_to_end_typing();
+        }
+        let due = self.typing.borrow().as_ref()?.due;
+        Some(due.saturating_sub(self.mac.now()).max(STEP))
+    }
 }
 
 impl<S: System> Messages<S> {
     pub fn new(mac: S) -> Self {
-        Self { mac, until: Cell::default(), acted: Cell::default(), typed_from: RefCell::default() }
+        Self {
+            mac,
+            until: Cell::default(),
+            acted: Cell::default(),
+            opened: RefCell::default(),
+            typing: RefCell::default(),
+            lags_since: Cell::default(),
+        }
+    }
+
+    fn begin(&self) {
+        let start = self.mac.now();
+        self.acted.set(false);
+        self.opened.borrow_mut().clear();
+        self.until.set(start + ACTION);
+        self.mac.stop_at(start + WHOLE);
     }
 
     /// What stands in the way of everything, without a look at Messages itself.
@@ -153,7 +207,7 @@ impl<S: System> Messages<S> {
     fn react(&self, message: &Message, part: u32, item: &str, on: bool) -> Done {
         self.at_message(message, part, |sought, bubble| {
             let screen = self.open_menu(message, sought, bubble, item)?;
-            let choice = &screen.items(item)?[0];
+            let choice = &self.item(&screen, item)?;
             // Choosing the one that is on takes it off.
             if choice.checked()? == on {
                 return Ok(());
@@ -180,7 +234,8 @@ impl<S: System> Messages<S> {
             }
             self.on_display()?;
             self.alone(&message.chat, &screen, "")?;
-            self.press(&screen.items("add_emoji_as_tapback")?[0], "Messages did not open its list of emoji")?;
+            let more = self.item(&screen, "add_emoji_as_tapback")?;
+            self.press_opening(Thing::Picker, &more, "Messages did not open its list of emoji")?;
             self.pick_emoji(&message.chat, known)
         })
     }
@@ -238,7 +293,7 @@ impl<S: System> Messages<S> {
             let chat = &message.chat;
             let menu = self.open_menu(message, sought, bubble, "reply…")?;
             self.alone(chat, &menu, "")?;
-            self.press(&menu.items("reply…")?[0], NOT_OPENED)?;
+            self.press(&self.item(&menu, "reply…")?, NOT_OPENED)?;
             let in_thread = |screen: &Screen<S::Element>| -> Done<bool> {
                 let Some(transcript) = screen.transcript() else { return Ok(false) };
                 Ok(self.is_open(chat)? && transcript.leave_thread()?.is_some() && sought.find(&transcript)?.is_some())
@@ -256,14 +311,19 @@ impl<S: System> Messages<S> {
         text: &str,
         is_right: impl Fn(&Screen<S::Element>) -> Done<bool>,
     ) -> Done {
+        let text = &line_breaks(text);
         self.alone(chat, &self.screen()?, "")?;
+        // Messages can make something else of it.
+        let mut held = String::new();
         let sent = (|| {
-            if !field.write(text) {
+            let taken = field.write(text);
+            held = field.value().unwrap_or_default();
+            if !taken {
                 return refuse(ErrorCode::Failed, NO_TEXT);
             }
             let written = |screen: &Screen<S::Element>| -> Done<bool> {
                 let Some(field) = screen.field() else { return Ok(false) };
-                Ok(field.value()? == text && screen.has_keyboard(&field)? && is_right(screen)?)
+                Ok(field.value()? == *text && screen.has_keyboard(&field)? && is_right(screen)?)
             };
             self.wait(NO_TEXT, |screen| Ok(written(screen)?.then_some(())))?;
             self.mac.sleep(SETTLE);
@@ -281,7 +341,7 @@ impl<S: System> Messages<S> {
         })();
         let Err(trouble) = sent else { return Ok(()) };
         self.until.set(self.until.get() + Duration::from_secs(2));
-        if self.take_back(chat, text) {
+        if self.take_back(chat, &[text.as_str(), &held]) {
             return Err(trouble);
         }
         let why = "the text was not sent and is still in the message field on the Mac";
@@ -291,10 +351,11 @@ impl<S: System> Messages<S> {
     /// Takes the text out of the field, and says whether it is certain to be gone. Messages keeps what
     /// is in the field as the draft of its chat, and a field of a chat that is no longer open takes a
     /// new value without passing it on. So only the open field counts, in the right chat.
-    fn take_back(&self, chat: &str, text: &str) -> bool {
+    fn take_back(&self, chat: &str, texts: &[&str]) -> bool {
         let is_empty = || -> Done<bool> {
             let Some(field) = self.screen()?.field() else { return Ok(false) };
-            if field.value()? == text {
+            let value = field.value()?;
+            if !value.is_empty() && texts.contains(&value.as_str()) {
                 field.write("");
             }
             self.mac.sleep(STEP);
@@ -321,12 +382,13 @@ impl<S: System> Messages<S> {
             return refuse(ErrorCode::Invalid, "the new text is empty");
         }
         self.own(message)?;
+        let text = &line_breaks(text);
         const NOT_OPENED: &str = "Messages did not open the message for editing";
         self.at_message(message, part, |sought, bubble| {
             let Some(old) = sought.text() else { return refuse(ErrorCode::Invalid, "only text can be edited") };
             let menu = self.open_menu(message, sought, bubble, "edit")?;
             self.alone(&message.chat, &menu, "")?;
-            self.press(&menu.items("edit")?[0], NOT_OPENED)?;
+            self.press_opening(Thing::Editor, &self.item(&menu, "edit")?, NOT_OPENED)?;
             let field = self.wait(NOT_OPENED, |screen| {
                 let Some((field, _)) = editor(screen)? else { return Ok(None) };
                 Ok((normalized(&field.value()?) == old).then_some(field))
@@ -338,7 +400,7 @@ impl<S: System> Messages<S> {
             self.mac.sleep(SETTLE);
             let send = self.wait(NO_TEXT, |screen| {
                 let Some((field, send)) = editor(screen)? else { return Ok(None) };
-                Ok((field.value()? == text && send.enabled()?).then_some(send))
+                Ok((field.value()? == *text && send.enabled()?).then_some(send))
             })?;
             self.alone(&message.chat, &self.screen()?, "")?;
             self.press_last(&send, "Messages did not take the edit")?;
@@ -351,7 +413,7 @@ impl<S: System> Messages<S> {
         self.at_message(message, part, |sought, bubble| {
             let menu = self.open_menu(message, sought, bubble, "undo_send")?;
             self.alone(&message.chat, &menu, "")?;
-            self.press_last(&menu.items("undo_send")?[0], "Messages did not unsend the message")
+            self.press_last(&self.item(&menu, "undo_send")?, "Messages did not unsend the message")
         })
     }
 
@@ -382,7 +444,7 @@ impl<S: System> Messages<S> {
     fn mark_read(&self, chat: &Chat, read: bool) -> Done {
         let (wanted, other) =
             if read { ("Mark as Read", "Mark as Unread") } else { ("Mark as Unread", "Mark as Read") };
-        self.at_chat(chat, |row| {
+        self.at_row(chat, |row| {
             if row.own_action(wanted)?.is_none() && row.own_action(other)?.is_none() {
                 // A row that is not on screen offers nothing.
                 row.perform("AXScrollToVisible");
@@ -400,34 +462,103 @@ impl<S: System> Messages<S> {
     }
 
     fn start_typing(&self, chat: &Chat) -> Done {
-        let back = self.arrive()?;
-        let from = self.typed_from.take().or(back.clone());
-        let typed = self.go_to_chat(chat, &back).and_then(|_| {
+        let known = self.typing.borrow().clone();
+        if let Some(typing) = known {
+            let screen = self.settled(|| self.screen())?;
+            let shown = screen.field().map(|field| field.value()).transpose()?.is_some_and(|text| text == TYPING);
+            if shown && same_chat(&typing.chat.guid, &chat.guid) && self.is_open(&chat.guid)? {
+                self.nobody(&chat.guid, &screen)?;
+                self.end_typing_in(TYPES);
+                return Ok(());
+            }
+            self.end_typing()?;
+        }
+        let from = self.arrive()?;
+        let there = self.go_to_view(chat, &from).and_then(|()| {
             let screen = self.screen()?;
             self.alone(&chat.guid, &screen, "")?;
-            self.acted.set(true);
-            match screen.field() {
-                Some(field) if field.write(TYPING) => Ok(()),
-                _ => refuse(ErrorCode::Failed, NO_TEXT),
-            }
+            self.certain(chat, &screen)?;
+            screen.field().ok_or(Trouble::Unreadable)
         });
-        match typed {
-            Ok(()) => drop(self.typed_from.replace(from)),
-            Err(_) => self.go_back(&from),
+        let field = match there {
+            Ok(field) => field,
+            Err(trouble) => {
+                self.go_back(&from);
+                return Err(trouble);
+            }
+        };
+        self.typing.replace(Some(Typing { chat: chat.clone(), from, due: Duration::ZERO, retry: RETRY }));
+        self.acted.set(true);
+        if field.write(TYPING) {
+            self.end_typing_in(TYPES);
+            return Ok(());
         }
-        typed
+        // It can still get there.
+        self.end_typing_in(RETRY);
+        refuse(ErrorCode::Failed, NO_TEXT)
     }
 
     fn stop_typing(&self, chat: &Chat) -> Done {
-        let field = self.settled(|| self.screen())?.field();
-        let typing = field.map(|field| field.value()).transpose()?.is_some_and(|text| text == TYPING);
-        // Whoever wrote something else, or went to another chat, ended it.
-        if typing && self.is_open(&chat.guid)? {
-            // This takes the space out.
-            self.arrive()?;
-            self.go_back(&self.typed_from.take());
+        if self.typing.borrow().as_ref().is_some_and(|typing| same_chat(&typing.chat.guid, &chat.guid)) {
+            // What does not work now is done later, so for whoever asked it is over.
+            self.try_to_end_typing();
         }
         Ok(())
+    }
+
+    fn end_typing_in(&self, time: Duration) {
+        if let Some(typing) = &mut *self.typing.borrow_mut() {
+            (typing.due, typing.retry) = (self.mac.now() + time, RETRY);
+        }
+    }
+
+    fn try_to_end_typing(&self) {
+        let ended = if self.obstacle().is_some() { refuse(ErrorCode::Unavailable, NO_CHAT) } else { self.end_typing() };
+        if ended.is_err()
+            && let Some(typing) = &mut *self.typing.borrow_mut()
+        {
+            typing.due = self.mac.now() + typing.retry;
+            typing.retry = (typing.retry * 2).min(RETRY_MOST);
+        }
+    }
+
+    /// Takes the space out of the chat that shows typing, wherever Messages is now, and goes back.
+    fn end_typing(&self) -> Done {
+        let Some(typing) = self.typing.borrow().clone() else { return Ok(()) };
+        let guid = &typing.chat.guid;
+        let (at, back) = if self.is_open(guid)? {
+            let screen = self.settled(|| self.screen())?;
+            if screen.is_occupied()? {
+                return refuse(ErrorCode::Busy, NOT_FINISHED);
+            }
+            self.nobody(guid, &screen)?;
+            (Some(guid.clone()), typing.from.clone())
+        } else {
+            let at = self.arrive()?;
+            (at.clone(), at)
+        };
+        let ended = self.go_to_view(&typing.chat, &at).and_then(|()| {
+            let screen = self.screen()?;
+            self.nobody(guid, &screen)?;
+            self.certain(&typing.chat, &screen)?;
+            let field = screen.field().ok_or(Trouble::Unreadable)?;
+            // Whoever wrote something else ended it.
+            if field.value()? == TYPING {
+                field.write("");
+                self.mac.sleep(STEP);
+                if field.value()? == TYPING {
+                    return refuse(ErrorCode::Failed, NO_TEXT);
+                }
+            }
+            Ok(())
+        });
+        if ended.is_ok() {
+            self.typing.take();
+        }
+        if ended.is_ok() || !same_chat(guid, at.as_deref().unwrap_or_default()) {
+            self.go_back(&back);
+        }
+        ended
     }
 
     fn compose(&self, addresses: &[String], text: &str) -> Done {
@@ -441,32 +572,27 @@ impl<S: System> Messages<S> {
             let mut before = None;
             let (chat, field) = self.wait("Messages did not address the new message", |screen| {
                 let (Some(item), Some(field)) = (self.open_item()?, screen.field()) else { return Ok(None) };
-                let chat = if item.starts_with(NEW_MESSAGE) && addressed(&screen.recipients()?, addresses) {
-                    item
-                } else {
-                    // It opens the chat there is with somebody, and one with more people does not say who they are.
-                    match (chat_in_item(&item), addresses) {
-                        (Some(guid), [address])
-                            if guid.contains(";-;") && chat_identifier(guid).eq_ignore_ascii_case(address) =>
-                        {
-                            guid.to_owned()
-                        }
-                        _ => return Ok(None),
-                    }
-                };
+                if let (Some(guid), [address]) = (chat_in_item(&item), addresses)
+                    && guid.contains(";-;")
+                    && chat_identifier(guid).eq_ignore_ascii_case(address)
+                {
+                    // The window does not say whose field it shows, and may still show another's.
+                    return refuse(ErrorCode::Ambiguous, "there is a conversation with that address already");
+                }
+                if !item.starts_with(NEW_MESSAGE) || !addressed(&screen.recipients()?, addresses) {
+                    return Ok(None);
+                }
+                let chat = item;
                 let now = Some((chat, field));
                 Ok(if std::mem::replace(&mut before, now.clone()) == now { now } else { None })
             })?;
-            let is_new = chat.starts_with(NEW_MESSAGE);
-            if is_new {
-                // Until Messages knows better, it takes a new address for one that only gets texts.
-                let patience = self.mac.now() + Duration::from_secs(3);
-                while field.text("AXPlaceholderValue")? != "iMessage" && self.mac.now() < patience {
-                    self.mac.sleep(STEP);
-                }
+            // Until Messages knows better, it takes a new address for one that only gets texts.
+            let patience = self.mac.now() + Duration::from_secs(3);
+            while field.text("AXPlaceholderValue")? != "iMessage" && self.mac.now() < patience {
+                self.mac.sleep(STEP);
             }
             self.send(&chat, &field, text, |screen| {
-                Ok(self.is_open(&chat)? && (!is_new || addressed(&screen.recipients()?, addresses)))
+                Ok(self.is_open(&chat)? && addressed(&screen.recipients()?, addresses))
             })
         })();
         self.go_back(&back);
@@ -476,13 +602,18 @@ impl<S: System> Messages<S> {
     fn rename(&self, chat: &Chat, name: &str) -> Done {
         self.group(chat)?;
         const NOT_OPENED: &str = "Messages did not open the name of the group";
-        self.at_chat(chat, |_| {
+        self.at_view(chat, || {
             let screen = self.screen()?;
             let Some(title) = screen.with_identifier("ConversationTitle") else {
                 return refuse(ErrorCode::Failed, NOT_OPENED);
             };
             self.alone(&chat.guid, &screen, "")?;
-            self.press_in_menu(&title, "edit_name_&_photo", NOT_OPENED)?;
+            self.certain(chat, &screen)?;
+            self.press_menu(&title)?;
+            let menu = self.wait_menu("edit_name_&_photo", NOT_OPENED, |_| Ok(true))?;
+            self.alone(&chat.guid, &menu, "")?;
+            self.certain(chat, &menu)?;
+            self.press_opening(Thing::Sheet, &self.item(&menu, "edit_name_&_photo")?, NOT_OPENED)?;
             let parts = |screen: &Screen<S::Element>| -> Done<Option<(S::Element, S::Element)>> {
                 let Some(sheet) = screen.sheet() else { return Ok(None) };
                 let nodes = everything(&sheet)?;
@@ -512,7 +643,7 @@ impl<S: System> Messages<S> {
                 let Some((field, done)) = parts(screen)? else { return Ok(None) };
                 Ok((field.value()? == name && done.enabled()?).then_some(done))
             })?;
-            self.nobody(&chat.guid, &self.screen()?)?;
+            self.still(chat, &self.screen()?)?;
             self.press_last(&done, "Messages did not rename the group")?;
             self.sheet_closes("Messages did not rename the group")
         })
@@ -522,7 +653,7 @@ impl<S: System> Messages<S> {
         self.group(chat)?;
         const NOT_OFFERED: &str = "Messages does not offer to add somebody to the group";
         const NOT_TAKEN: &str = "Messages did not take the address";
-        self.with_details(chat, |_| {
+        self.with_details(chat, || {
             let screen = self.screen()?;
             let buttons = screen.buttons("Add")?;
             let [add] = buttons.as_slice() else { return refuse(ErrorCode::Failed, NOT_OFFERED) };
@@ -530,7 +661,8 @@ impl<S: System> Messages<S> {
                 return refuse(ErrorCode::Failed, NOT_OFFERED);
             }
             self.alone(&chat.guid, &screen, "")?;
-            self.press(add, NOT_OFFERED)?;
+            self.certain(chat, &screen)?;
+            self.press_opening(Thing::Sheet, add, NOT_OFFERED)?;
             let field = self.wait(NOT_OFFERED, |screen| {
                 let Some(sheet) = screen.sheet() else { return Ok(None) };
                 Ok(everything(&sheet)?.into_iter().find(|node| node.identifier == "To:").map(|node| node.element))
@@ -554,7 +686,7 @@ impl<S: System> Messages<S> {
                 let mut add = named_buttons(&nodes, "Add")?;
                 Ok(if add.len() == 1 && add[0].enabled()? { add.pop() } else { None })
             })?;
-            self.nobody(&chat.guid, &self.screen()?)?;
+            self.still(chat, &self.screen()?)?;
             self.press_last(&add, "Messages did not add them")?;
             self.sheet_closes("Messages did not add them")
         })
@@ -562,10 +694,12 @@ impl<S: System> Messages<S> {
 
     fn remove_member(&self, chat: &Chat, address: &str) -> Done {
         self.group(chat)?;
-        self.with_details(chat, |_| {
+        self.with_details(chat, || {
             let people = self.screen()?.nodes.into_iter();
             for person in people.filter(|node| node.identifier.starts_with("AvatarView-GroupParticipant")) {
-                self.alone(&chat.guid, &self.screen()?, "")?;
+                let screen = self.screen()?;
+                self.alone(&chat.guid, &screen, "")?;
+                self.certain(chat, &screen)?;
                 self.press_menu(&person.element)?;
                 let shown = self.wait(NO_MENU, |screen| {
                     let Some(menu) = screen.menu() else { return Ok(None) };
@@ -586,8 +720,9 @@ impl<S: System> Messages<S> {
                         );
                     };
                     self.alone(&chat.guid, &screen, "")?;
-                    self.press(remove, "Messages did not remove them")?;
-                    self.confirm(&chat.guid, "Remove", "Messages did not remove them")?;
+                    self.certain(chat, &screen)?;
+                    self.press_asking(remove, "Messages did not remove them")?;
+                    self.confirm(chat, "Remove", "Messages did not remove them")?;
                     return self.sheet_closes("Messages did not remove them");
                 }
                 self.close_menu()?;
@@ -598,7 +733,7 @@ impl<S: System> Messages<S> {
 
     fn leave(&self, chat: &Chat) -> Done {
         self.group(chat)?;
-        self.with_details(chat, |_| {
+        self.with_details(chat, || {
             let screen = self.screen()?;
             let buttons = screen.buttons("Leave this Conversation")?;
             let button = match buttons.as_slice() {
@@ -612,8 +747,8 @@ impl<S: System> Messages<S> {
             };
             self.certain(chat, &screen)?;
             self.alone(&chat.guid, &screen, "")?;
-            self.press(button, "Messages did not leave the group")?;
-            self.confirm(&chat.guid, "Leave", "Messages did not leave the group")?;
+            self.press_asking(button, "Messages did not leave the group")?;
+            self.confirm(chat, "Leave", "Messages did not leave the group")?;
             self.sheet_closes("Messages did not leave the group")
         })
     }
@@ -621,9 +756,10 @@ impl<S: System> Messages<S> {
     fn delete(&self, chat: &Chat) -> Done {
         const NOT_DELETED: &str = "Messages did not delete the conversation";
         let from = self.arrive()?;
-        let deleted = self.go_to_chat(chat, &from).and_then(|row| {
+        let before = self.row_before(chat, &from)?;
+        let deleted = self.go_to_view(chat, &from).and_then(|()| {
+            let row = self.row_of(chat, &before)?;
             let screen = self.screen()?;
-            self.certain(chat, &screen)?;
             if row.own_action("Delete…")?.is_none() {
                 row.perform("AXScrollToVisible");
                 self.mac.sleep(SETTLE);
@@ -633,10 +769,13 @@ impl<S: System> Messages<S> {
                 return refuse(ErrorCode::Ambiguous, NO_CHAT);
             }
             self.alone(&chat.guid, &screen, "")?;
+            self.certain(chat, &screen)?;
+            self.opening(Thing::Sheet, &screen)?;
+            self.acted.set(true);
             if !row.perform(&action) {
                 return refuse(ErrorCode::Failed, NOT_DELETED);
             }
-            self.confirm(&chat.guid, "Delete", NOT_DELETED)?;
+            self.confirm(chat, "Delete", NOT_DELETED)?;
             self.wait(NOT_DELETED, |screen| {
                 // The first time, it tells where the messages went, and deletes nothing until that is read.
                 if let Some(sheet) = screen.sheet()
@@ -656,34 +795,54 @@ impl<S: System> Messages<S> {
         if chat.is_group { Ok(()) } else { refuse(ErrorCode::Invalid, "that conversation is not a group") }
     }
 
-    /// One more proof that this is the chat, for what cannot be undone: it shows the chat's last
-    /// message, or its name.
+    /// The proof that the conversation in the window is this chat's: it shows the chat's last message,
+    /// or its name. The window follows some time after the preferences and the list.
     fn certain(&self, chat: &Chat, screen: &Screen<S::Element>) -> Done {
-        if let Some(message) = &chat.last_message
-            && let Some(part) = message.parts.iter().map(part_index).max()
-            && let Ok(sought) = Sought::new(&self.mac, message, part)
-        {
-            return match screen.transcript().map(|transcript| sought.find(&transcript)).transpose()?.flatten() {
-                Some(_) => Ok(()),
-                None => refuse(ErrorCode::Ambiguous, "the conversation could not be told apart with certainty"),
-            };
+        let shown = match self.last_message(chat) {
+            Some((_, sought)) => match screen.transcript() {
+                Some(transcript) => sought.find(&transcript)?.is_some(),
+                None => false,
+            },
+            None => {
+                let title = screen.with_identifier("ConversationTitle").map(|title| title.label()).transpose()?;
+                let title = title.unwrap_or_default();
+                chat.name.as_ref().is_some_and(|name| !name.is_empty() && title.trim_matches('\u{200e}') == name)
+            }
+        };
+        if shown { Ok(()) } else { refuse(ErrorCode::Ambiguous, NOT_THIS_CHAT) }
+    }
+
+    /// The last message of a chat as a link says it, and what its bubble shows.
+    fn last_message(&self, chat: &Chat) -> Option<(String, Sought)> {
+        let message = chat.last_message.as_ref()?;
+        let part = message.parts.iter().map(part_index).max()?;
+        Some((message_link(message, part), Sought::new(&self.mac, message, part).ok()?))
+    }
+
+    /// The last look before the button of a sheet this action opened. A sheet that hides the
+    /// conversation stays with the one it was opened from.
+    fn still(&self, chat: &Chat, screen: &Screen<S::Element>) -> Done {
+        self.nobody(&chat.guid, screen)?;
+        if screen.transcript().is_some() {
+            return self.certain(chat, screen);
         }
-        let title = screen.with_identifier("ConversationTitle").map(|title| title.label()).transpose()?;
-        let title = title.unwrap_or_default();
-        if chat.name.as_ref().is_some_and(|name| !name.is_empty() && title.trim_matches('\u{200e}') == name) {
+        let sheet = screen.sheet();
+        if sheet.is_some() && self.opened.borrow().contains(&(Thing::Sheet, sheet)) {
             return Ok(());
         }
-        refuse(ErrorCode::Ambiguous, "the conversation could not be told apart with certainty")
+        refuse(ErrorCode::Ambiguous, NOT_THIS_CHAT)
     }
 
     /// Presses the button of the question Messages asks before it does something for good.
-    fn confirm(&self, chat: &str, name: &str, why: &str) -> Done {
+    fn confirm(&self, chat: &Chat, name: &str, why: &str) -> Done {
         let button = self.wait(why, |screen| {
             let Some(sheet) = screen.sheet() else { return Ok(None) };
             let mut buttons = named_buttons(&everything(&sheet)?, name)?;
             Ok(if buttons.len() == 1 { buttons.pop() } else { None })
         })?;
-        self.nobody(chat, &self.screen()?)?;
+        // It asks, so nothing was done yet.
+        self.acted.set(false);
+        self.still(chat, &self.screen()?)?;
         self.press_last(&button, why)
     }
 
@@ -692,7 +851,7 @@ impl<S: System> Messages<S> {
     }
 
     /// Does `work` with the details of a group open, and closes them unless they were.
-    fn with_details(&self, chat: &Chat, work: impl FnOnce(&S::Element) -> Done) -> Done {
+    fn with_details(&self, chat: &Chat, work: impl FnOnce() -> Done) -> Done {
         const DETAILS: &str = "DetailsHeaderTitle";
         const NOT_OPENED: &str = "Messages did not open the details of the group";
         let toggle = |screen: &Screen<S::Element>| -> Done {
@@ -703,16 +862,17 @@ impl<S: System> Messages<S> {
                 _ => refuse(ErrorCode::Failed, NOT_OPENED),
             }
         };
-        self.at_chat(chat, |row| {
+        self.at_view(chat, || {
             let screen = self.screen()?;
             let were_open = screen.with_identifier(DETAILS).is_some();
             if !were_open {
                 self.alone(&chat.guid, &screen, "")?;
+                self.certain(chat, &screen)?;
                 toggle(&screen)?;
                 self.wait(NOT_OPENED, |screen| Ok(screen.with_identifier(DETAILS).map(drop)))?;
                 self.mac.sleep(SETTLE);
             }
-            let done = work(row);
+            let done = work();
             if !were_open {
                 self.tidy();
                 if let Ok(screen) = self.screen()
@@ -753,14 +913,47 @@ impl<S: System> Messages<S> {
         self.press(element, why)
     }
 
+    /// A press after which Messages asks whether it should. It is not certain to ask.
+    fn press_asking(&self, element: &S::Element, why: &str) -> Done {
+        self.opening(Thing::Sheet, &self.screen()?)?;
+        self.press_last(element, why)
+    }
+
+    fn press_opening(&self, thing: Thing, element: &S::Element, why: &str) -> Done {
+        self.opening(thing, &self.screen()?)?;
+        self.press(element, why)
+    }
+
     fn press_menu(&self, element: &S::Element) -> Done {
+        self.opening(Thing::Menu, &self.screen()?)?;
         if element.perform("AXShowMenu") { Ok(()) } else { refuse(ErrorCode::Failed, NO_MENU) }
     }
 
-    fn press_in_menu(&self, element: &S::Element, item: &str, why: &str) -> Done {
-        self.press_menu(element)?;
-        let screen = self.wait_menu(item, why, |_| Ok(true))?;
-        self.press(&screen.items(item)?[0], why)
+    /// The item of the open menu with that name. A menu can close between two looks.
+    fn item(&self, screen: &Screen<S::Element>, name: &str) -> Done<S::Element> {
+        match screen.items(name)?.as_slice() {
+            [item] => Ok(item.clone()),
+            _ => refuse(ErrorCode::Failed, "the menu closed in Messages on the Mac"),
+        }
+    }
+
+    // What is opened on the way
+
+    /// Says that the next press opens something, so that it is known whose it is.
+    fn opening(&self, thing: Thing, screen: &Screen<S::Element>) -> Done {
+        if find_thing(thing, screen)?.is_some() {
+            return refuse(ErrorCode::Busy, BUSY);
+        }
+        self.opened.borrow_mut().push((thing, None));
+        Ok(())
+    }
+
+    /// Keeps the elements of what was opened, as they appear.
+    fn recognise(&self, screen: &Screen<S::Element>) -> Read<()> {
+        for (thing, element) in self.opened.borrow_mut().iter_mut().filter(|(_, element)| element.is_none()) {
+            *element = find_thing(*thing, screen)?;
+        }
+        Ok(())
     }
 
     /// Waits for a menu with that item in it once.
@@ -810,7 +1003,7 @@ impl<S: System> Messages<S> {
     }
 
     fn close_menu(&self) -> Done {
-        if let Some(menu) = self.screen()?.menu() {
+        if let Some((Thing::Menu, Some(menu))) = self.opened.borrow().last() {
             menu.perform("AXCancel");
         }
         self.wait("a menu stays open in Messages on the Mac", |screen| Ok(screen.menu().is_none().then_some(())))
@@ -874,9 +1067,15 @@ impl<S: System> Messages<S> {
 
     /// Makes sure nobody is there and nothing is half done, and gives the chat to come back to.
     fn arrive(&self) -> Done<Option<String>> {
+        let typing = self.typing.borrow().as_ref().map(|typing| typing.chat.guid.clone());
+        if let Some(chat) = typing
+            && self.is_open(&chat)?
+        {
+            self.end_typing()?;
+        }
         let screen = self.settled(|| self.screen())?;
         if screen.is_occupied()? {
-            return refuse(ErrorCode::Busy, "Messages on the Mac is waiting for somebody to finish something");
+            return refuse(ErrorCode::Busy, NOT_FINISHED);
         }
         let Some(item) = self.open_item()? else { return refuse(ErrorCode::Busy, NO_CHAT) };
         let Some(chat) = chat_in_item(&item) else {
@@ -918,44 +1117,67 @@ impl<S: System> Messages<S> {
                 return Ok(());
             }
             // Whoever is there now matters more than what was open. A draft stays with its chat.
-            self.nobody(open, &self.screen()?)?;
+            let screen = self.screen()?;
+            self.nobody(open, &screen)?;
+            let before = looks(&screen)?;
+            self.lags_since.set(Some(self.mac.now()));
             self.mac.open(&chat_link(back));
-            self.wait(NO_CHAT, |_| Ok(self.is_open(back)?.then_some(())))
+            self.wait(NO_CHAT, |screen| Ok((self.is_open(back)? && looks(screen)? != before).then_some(())))?;
+            self.lags_since.set(None);
+            Ok(())
         })();
     }
 
-    /// Closes what an action that stopped halfway left open.
+    /// Closes what an action that stopped halfway left open, and nothing that somebody else opened.
     fn tidy(&self) {
-        let end = self.mac.now() + Duration::from_secs(2);
-        while self.mac.now() < end {
-            match self.screen().and_then(|screen| self.close_one(&screen)) {
-                Ok(true) => return,
+        let start = self.mac.now();
+        while self.mac.now() < start + Duration::from_secs(2) {
+            let is_late = self.mac.now() > start + Duration::from_secs(1);
+            match self.screen().and_then(|screen| self.close_last(&screen, is_late)) {
+                Ok(true) => break,
                 _ => self.mac.sleep(STEP),
             }
         }
+        self.opened.borrow_mut().clear();
     }
 
-    /// Closes the topmost thing that is open. True when there is none.
-    fn close_one(&self, screen: &Screen<S::Element>) -> Done<bool> {
-        if let Some(menu) = screen.menu() {
-            menu.perform("AXCancel");
-        } else if let Some(sheet) = screen.sheet() {
-            for cancel in named_buttons(&everything(&sheet)?, "Cancel")? {
-                cancel.perform("AXPress");
+    /// Closes the last thing that was opened. True when there is none left.
+    fn close_last(&self, screen: &Screen<S::Element>, is_late: bool) -> Done<bool> {
+        let Some((thing, element)) = self.opened.borrow().last().cloned() else { return Ok(true) };
+        let is_ours = match (find_thing(thing, screen)?, &element) {
+            // It was closed, or did not come.
+            (None, Some(_)) => false,
+            (None, None) if is_late => false,
+            (None, None) => return Ok(false),
+            (Some(now), Some(element)) if now == *element => true,
+            // The list of emoji is made of more than one thing, and what was not seen to open can only
+            // be somebody else's when there is somebody.
+            (Some(_), element) => (element.is_none() || thing == Thing::Picker) && !self.somebody_is_here(screen)?,
+        };
+        if !is_ours {
+            self.opened.borrow_mut().pop();
+            return Ok(false);
+        }
+        match thing {
+            Thing::Menu => drop(screen.menu().map(|menu| menu.perform("AXCancel"))),
+            Thing::Sheet => {
+                if let Some(sheet) = screen.sheet() {
+                    for cancel in named_buttons(&everything(&sheet)?, "Cancel")? {
+                        cancel.perform("AXPress");
+                    }
+                }
             }
-        } else if let Some(cancel) = screen.buttons("Cancel edit")?.first() {
-            cancel.perform("AXPress");
-        } else if screen.is_occupied()? {
-            if let Some(search) = emoji_search(screen)? {
-                search.write("");
+            Thing::Editor => drop(screen.buttons("Cancel edit")?.first().map(|cancel| cancel.perform("AXPress"))),
+            Thing::Picker => {
+                if let Some(search) = emoji_search(screen)? {
+                    search.write("");
+                }
+                match screen.buttons("Close custom emoji picker")?.first() {
+                    Some(close) if screen.popover().is_none() => drop(close.perform("AXPress")),
+                    _ => drop(self.mac.press(Key::Escape)),
+                }
+                self.mac.sleep(SETTLE);
             }
-            match screen.buttons("Close custom emoji picker")?.first() {
-                Some(close) if screen.popover().is_none() => drop(close.perform("AXPress")),
-                _ => drop(self.mac.press(Key::Escape)),
-            }
-            self.mac.sleep(SETTLE);
-        } else {
-            return Ok(true);
         }
         Ok(false)
     }
@@ -978,16 +1200,24 @@ impl<S: System> Messages<S> {
     fn at_message(&self, message: &Message, part: u32, work: impl FnOnce(&Sought, &S::Element) -> Done) -> Done {
         let sought = Sought::new(&self.mac, message, part)?;
         let back = self.arrive()?;
-        self.mac.open(&link(&[("message-guid", &format!("p:{part}/{}", message.guid))]));
-        let done = self.find(&message.chat, &sought).and_then(|bubble| work(&sought, &bubble));
+        let found = self.find(&message.chat, &message_link(message, part), &sought);
+        let done = found.and_then(|bubble| work(&sought, &bubble));
         self.go_back(&back);
         done
     }
 
-    /// The message's bubble, once the same one was there twice in a row: the list moves while a chat
+    /// Opens the link of a message and finds its bubble, once the same one was there twice in a row: the list moves while a chat
     /// opens, and reuses its bubbles for other messages. Messages selects the bubble a link is for,
     /// which is the proof that the list already is this chat's.
-    fn find(&self, chat: &str, sought: &Sought) -> Done<S::Element> {
+    fn find(&self, chat: &str, link: &str, sought: &Sought) -> Done<S::Element> {
+        // One like it that is still selected from before would pass for it.
+        let is_selected = |screen: &Screen<S::Element>| -> Done<bool> {
+            let Some(transcript) = screen.transcript() else { return Ok(false) };
+            let found = sought.find(&transcript)?;
+            Ok(found.map(|bubble| bubble.flag("AXSelected")).transpose()?.flatten().unwrap_or(false))
+        };
+        self.wait(NOT_CERTAIN, |screen| Ok((!is_selected(screen)?).then_some(()))).map_err(ambiguous)?;
+        self.mac.open(link);
         let mut last: Option<S::Element> = None;
         let mut selected = false;
         let found = self.wait(NOT_CERTAIN, |screen| {
@@ -1008,34 +1238,80 @@ impl<S: System> Messages<S> {
             last = found;
             Ok(if same && selected { last.clone() } else { None })
         });
-        found.map_err(|trouble| match trouble {
-            Trouble::Refused(refusal) if refusal.message == NOT_CERTAIN => {
-                Refusal::new(ErrorCode::Ambiguous, NOT_CERTAIN).into()
-            }
-            other => other,
-        })
+        found.map_err(ambiguous)
     }
 
     /// Goes to a chat, does `work` with its row in the list and brings the chat back that was open.
-    fn at_chat(&self, chat: &Chat, work: impl FnOnce(&S::Element) -> Done) -> Done {
+    fn at_row(&self, chat: &Chat, work: impl FnOnce(&S::Element) -> Done) -> Done {
         let back = self.arrive()?;
-        let done = self.go_to_chat(chat, &back).and_then(|row| work(&row));
+        let before = self.row_before(chat, &back)?;
+        if !is_same(&back, chat) {
+            self.mac.open(&chat_link(&chat.guid));
+        }
+        let done = self.row_of(chat, &before).and_then(|row| work(&row));
         self.go_back(&back);
         done
     }
 
-    /// The preference, the list and the conversation change one after the other. The list is this
-    /// chat's once another row is selected than before.
-    fn go_to_chat(&self, chat: &Chat, back: &Option<String>) -> Done<S::Element> {
-        let moves = !back.as_ref().is_some_and(|back| same_chat(back, &chat.guid));
-        let before = if moves { self.screen()?.row()? } else { None };
+    /// The same for what is done in its conversation, which has to be in the window for that.
+    fn at_view(&self, chat: &Chat, work: impl FnOnce() -> Done) -> Done {
+        let back = self.arrive()?;
+        let done = self.go_to_view(chat, &back).and_then(|()| work());
+        self.go_back(&back);
+        done
+    }
+
+    /// Goes to a chat and waits until its conversation is in the window. When what was there before
+    /// would pass for it, only the bubble that Messages selects for a link is proof.
+    fn go_to_view(&self, chat: &Chat, back: &Option<String>) -> Done {
+        let moves = !is_same(back, chat);
+        let lags = self.lags_since.get().is_some_and(|since| self.mac.now() < since + LAG);
+        let is_doubtful = (moves || lags) && self.certain(chat, &self.screen()?).is_ok();
+        let last = self.last_message(chat);
+        if is_doubtful {
+            let Some((link, sought)) = last else { return refuse(ErrorCode::Ambiguous, NOT_THIS_CHAT) };
+            return self.find(&chat.guid, &link, &sought).map(drop);
+        }
         if moves {
             self.mac.open(&chat_link(&chat.guid));
         }
+        let start = self.mac.now();
+        let mut asked = false;
+        self.wait(NOT_THIS_CHAT, |screen| {
+            if !self.is_open(&chat.guid)? || screen.field().is_none() {
+                return Ok(None);
+            }
+            match self.certain(chat, screen) {
+                Ok(()) => return Ok(Some(())),
+                Err(Trouble::Unreadable) => return Err(Trouble::Unreadable),
+                Err(_) => {}
+            }
+            // It can be scrolled to another place.
+            if let Some((link, _)) = &last
+                && !asked
+                && self.mac.now() > start + Duration::from_secs(1)
+            {
+                asked = true;
+                self.nobody(&chat.guid, screen)?;
+                self.mac.open(link);
+            }
+            Ok(None)
+        })
+        .map_err(ambiguous)
+    }
+
+    /// The row that is selected before Messages goes to a chat, when it is another's.
+    fn row_before(&self, chat: &Chat, back: &Option<String>) -> Done<Option<S::Element>> {
+        Ok(if is_same(back, chat) { None } else { self.screen()?.row()? })
+    }
+
+    /// The row of the chat that was opened. The list follows the preferences: it is this chat's once
+    /// another row is selected than before.
+    fn row_of(&self, chat: &Chat, before: &Option<S::Element>) -> Done<S::Element> {
         let mut last = None;
-        self.wait(NO_CHAT, |screen| {
-            let there = self.is_open(&chat.guid)? && screen.field().is_some() && screen.transcript().is_some();
-            let row = if there { screen.row()?.filter(|row| Some(row) != before.as_ref()) } else { None };
+        self.wait("Messages did not select the conversation in its list", |screen| {
+            let row = if self.is_open(&chat.guid)? { screen.row()? } else { None };
+            let row = row.filter(|row| Some(row) != before.as_ref());
             let same = row.is_some() && row == last;
             last = row;
             Ok(if same { last.clone() } else { None })
@@ -1068,7 +1344,10 @@ impl<S: System> Messages<S> {
     ) -> Done<Screen<S::Element>> {
         let until = self.until.get().min(self.mac.now() + PATIENCE);
         loop {
-            let looked = self.screen().and_then(|screen| Ok(look(&screen)?.then_some(screen)));
+            let looked = self.screen().and_then(|screen| {
+                self.recognise(&screen)?;
+                Ok(look(&screen)?.then_some(screen))
+            });
             let unreadable = match looked {
                 Ok(Some(screen)) => return Ok(screen),
                 Ok(None) => false,
@@ -1101,6 +1380,47 @@ fn part_index(part: &petrel_proto::Part) -> u32 {
     match part {
         Text { index, .. } | Attachment { index, .. } | Unsent { index } => *index,
     }
+}
+
+/// When something could not be told apart in time, that is what the refusal is for.
+fn ambiguous(trouble: Trouble) -> Trouble {
+    match trouble {
+        Trouble::Refused(refusal) if [NOT_CERTAIN, NOT_THIS_CHAT].contains(&refusal.message.as_str()) => {
+            Refusal { code: ErrorCode::Ambiguous, ..refusal }.into()
+        }
+        other => other,
+    }
+}
+
+fn is_same(open: &Option<String>, chat: &Chat) -> bool {
+    open.as_ref().is_some_and(|open| same_chat(open, &chat.guid))
+}
+
+/// What of the window is one conversation's: its name and its bubbles.
+fn looks<E: Element>(screen: &Screen<E>) -> Read<Vec<String>> {
+    let shows = |node: &&Node<E>| node.identifier == "ConversationTitle" || node.identifier == "Sticker";
+    screen.nodes.iter().filter(shows).map(|node| node.element.label()).collect()
+}
+
+fn find_thing<E: Element>(thing: Thing, screen: &Screen<E>) -> Read<Option<E>> {
+    Ok(match thing {
+        Thing::Menu => screen.menu(),
+        Thing::Sheet => screen.sheet(),
+        Thing::Editor => screen.buttons("Cancel edit")?.pop(),
+        Thing::Picker => match screen.popover() {
+            Some(popover) => Some(popover),
+            None => screen.buttons("Close custom emoji picker")?.pop(),
+        },
+    })
+}
+
+/// The one kind of line break Messages has in a text.
+fn line_breaks(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn message_link(message: &Message, part: u32) -> String {
+    link(&[("message-guid", &format!("p:{part}/{}", message.guid))])
 }
 
 fn link(query: &[(&str, &str)]) -> String {
