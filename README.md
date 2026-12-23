@@ -43,8 +43,10 @@ curl -fLO https://raw.githubusercontent.com/FormalStudio/petrel/main/packaging/s
 launchctl bootstrap gui/$(id -u) studio.formal.petrel.plist
 ```
 
-In System Settings, Privacy & Security, give Petrel Full Disk Access, to read your messages. macOS asks
-by itself whether it may control Messages, to send them. With Accessibility it can also react, edit and reply.
+In System Settings, Privacy & Security, give Petrel Full Disk Access, to read your messages. Then open Messages:
+macOS asks whether Petrel may control it, to send them. Petrel waits with that question until your desktop is
+the one on the display. To react and edit too, add Petrel under System & App Protection Override and choose
+Messages (before macOS 27.3 that list is called Accessibility).
 
 Now connect a client:
 

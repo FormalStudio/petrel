@@ -131,10 +131,8 @@ async fn serve(paths: Paths) -> Result<()> {
         webhooks::Courier::new(config.webhook_hosts.clone())?,
     );
     app.set_link(link::read());
-    app.set_mute(script::obstacle(false));
-    let asking = app.clone();
-    // It lasts until somebody at the Mac has answered.
-    std::thread::spawn(move || asking.set_mute(script::obstacle(true)));
+    app.set_mute(script::obstacle());
+    std::thread::spawn(script::keep_asking);
 
     let (stopped, mut has_stopped) = tokio::sync::oneshot::channel();
     let watching = app.clone();
@@ -148,7 +146,7 @@ async fn serve(paths: Paths) -> Result<()> {
             if let Ok(link) = tokio::task::spawn_blocking(link::read).await {
                 linked.set_link(link);
             }
-            if let Ok(reason) = tokio::task::spawn_blocking(|| script::obstacle(false)).await {
+            if let Ok(reason) = tokio::task::spawn_blocking(script::obstacle).await {
                 linked.set_mute(reason);
             }
             let cache = linked.paths.cache.clone();

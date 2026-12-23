@@ -168,15 +168,15 @@ the display of the Mac.
 | Delivery, read and "delivered quietly" receipts | database | done |
 | Contacts with photos | database | done |
 | Search | database | done |
-| Send text and files, to a chat or an address | script | built, not tried live |
+| Send text and files, to a chat or an address | script | done |
 | Send later | journal and script | done |
 | Webhooks | journal | done |
 | Tapbacks and emoji reactions, sent | driver, a new emoji only on display | done |
 | Replies, sent | driver, only on display | built, not tried live |
-| Edit and unsend | driver | built, not tried live |
+| Edit and unsend | driver | done |
 | Mark read | driver | done |
-| Mark unread | driver | built, not tried live |
-| Typing indicator, sent | driver | built, not tried live |
+| Mark unread | driver | done |
+| Typing indicator, sent | driver | done |
 | New group, group name, new members | driver, only on display | built, not tried live |
 | Remove a member, leave a group | driver | built, not tried live |
 | Delete a chat | driver | done |
@@ -325,10 +325,15 @@ another one comes, one of the address with the most is ended for it.
 | --- | --- | --- |
 | Full Disk Access | chat.db, attachments, contacts | Petrel does not start, and says why |
 | Automation of Messages | sending | Read-only |
-| Accessibility | the driver | Everything marked "driver" is off |
+| System & App Protection Override for Messages (Accessibility before macOS 27.3) | the driver | Everything marked "driver" is off |
 | root, once, for `petrel link setup` | the ping | Messages can be late behind a router like the one above |
 
 macOS ties a permission to the program's signature, so releases are signed with one certificate.
+
+Automation is the one that only comes through a question. macOS takes the question back at once when the
+desktop of the owner is not on the display, and what it writes down then makes the switch in System
+Settings do nothing. So Petrel waits until that desktop is on the display and Messages is open.
+`tccutil reset AppleEvents studio.formal.petrel` removes such a leftover.
 
 Messages' text, names and addresses are never logged.
 

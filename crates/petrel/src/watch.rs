@@ -5,6 +5,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::{Duration, Instant};
 
 use petrel_proto::{Chat, EventBody, Message, Millis, ReactionChange};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::chatdb::{ChatDb, Known};
 use crate::journal::{Job, Journal, Order, Watched, WatchedChange, maybe_sent};
@@ -173,7 +174,8 @@ fn is_of(job: &Job, message: &Message) -> bool {
         }
     };
     if let Some(name) = name {
-        return message.attachments().any(|file| file.name == name);
+        // Messages takes an ü apart in the name of a file.
+        return message.attachments().any(|file| file.name.nfc().eq(name.nfc()));
     }
     let sent = message.text();
     text.is_some_and(|text| comparable(text) == comparable(&sent))
@@ -521,6 +523,19 @@ mod tests {
         let sql = "INSERT INTO chat (ROWID, guid, style, chat_identifier) VALUES (3, 'any;-;ben@example.com', 45, 'b')";
         setup.fixture.db.execute(sql, []).unwrap();
         setup.fixture.say(Said { chat: 3, guid: "A", text: Some("a\nb"), from: None, date: millis() });
+        setup.tick();
+        assert!(matches!(setup.journal.send("1").unwrap().unwrap().state, SendState::Sent { .. }));
+    }
+
+    #[test]
+    fn a_file_is_found_when_its_name_is_written_another_way() {
+        let mut setup = Setup::new();
+        let message = NewMessage { id: "1".into(), name: Some("f\u{fc}r.png".into()), ..NewMessage::default() };
+        setup.journal.accept("1", &Order::Chat { chat: DM.into(), message }).unwrap();
+        let job = setup.journal.next_queued().unwrap().unwrap();
+        setup.journal.hand_over(&job, 1).unwrap();
+        let row = setup.say("A", Some("\u{fffc}"), None, millis());
+        setup.fixture.attach(row, "F", "fu\u{308}r.png", "image/png", Some(b"x"));
         setup.tick();
         assert!(matches!(setup.journal.send("1").unwrap().unwrap().state, SendState::Sent { .. }));
     }

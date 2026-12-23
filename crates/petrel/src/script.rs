@@ -27,27 +27,52 @@ pub enum Content<'a> {
     File(&'a Path),
 }
 
-#[cfg(target_os = "macos")]
 const NOT_ALLOWED: &str = "macOS does not let Petrel control Messages: allow it on the Mac in System Settings, Privacy & Security, Automation";
+const NOT_RUNNING: &str = "Messages is not running";
 
-/// Why sending does not work now, or None when it does. With `ask`, macOS may put up its question,
-/// and this returns when somebody has answered it.
-pub fn obstacle(ask: bool) -> Option<String> {
+#[derive(Clone, Copy, PartialEq)]
+pub enum Permission {
+    Given,
+    Missing,
+    /// macOS only says it while Messages runs.
+    Unknown,
+}
+
+/// Whether Petrel may send through Messages. With `ask`, macOS may put up its question, and this
+/// returns when somebody has answered it.
+pub fn permission(ask: bool) -> Permission {
     #[cfg(target_os = "macos")]
-    match permission(ask) {
-        // Not running. The script starts it.
-        0 | -600 => None,
-        _ => Some(NOT_ALLOWED.to_owned()),
+    match determine(ask) {
+        0 => Permission::Given,
+        -600 => Permission::Unknown,
+        _ => Permission::Missing,
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = ask;
-        None
+        Permission::Given
+    }
+}
+
+/// Why sending does not work now, or None when nothing is known to be in its way.
+pub fn obstacle() -> Option<String> {
+    (permission(false) == Permission::Missing).then(|| NOT_ALLOWED.to_owned())
+}
+
+/// Asks for the permission whenever it is missing, also after a reset. macOS takes back a question it
+/// cannot show, and what it writes down for that also spoils the switch in System Settings, so the
+/// desktop has to be on the display.
+pub fn keep_asking() {
+    loop {
+        if permission(false) == Permission::Missing && crate::driver::on_console() {
+            permission(true);
+        }
+        std::thread::sleep(Duration::from_secs(5));
     }
 }
 
 #[cfg(target_os = "macos")]
-fn permission(ask: bool) -> i32 {
+fn determine(ask: bool) -> i32 {
     use std::ffi::c_void;
 
     #[repr(C, packed(2))]
@@ -87,9 +112,11 @@ pub async fn send(target: Target<'_>, content: Content<'_>) -> Result<(), Script
     if cfg!(test) {
         return Err(ScriptError::Refused("a test sends nothing".to_owned()));
     }
-    // Without the permission Messages never gets the event, and the script waits for nothing.
-    if let Ok(Some(reason)) = tokio::task::spawn_blocking(|| obstacle(false)).await {
-        return Err(ScriptError::Refused(reason));
+    // An event without the permission makes macOS ask for it, on the display or not.
+    match running_permission().await {
+        Permission::Given => {}
+        Permission::Missing => return Err(ScriptError::Refused(NOT_ALLOWED.to_owned())),
+        Permission::Unknown => return Err(ScriptError::Refused(NOT_RUNNING.to_owned())),
     }
     let source = source(&target, &content);
     let refused = |error: std::io::Error| ScriptError::Refused(format!("the script did not start: {error}"));
@@ -111,6 +138,22 @@ pub async fn send(target: Target<'_>, content: Content<'_>) -> Result<(), Script
         Ok(Err(error)) => Err(ScriptError::Unclear(error.to_string())),
         Err(_) => Err(ScriptError::Unclear("Messages did not answer".to_owned())),
     }
+}
+
+/// The permission, after starting Messages when that is what it takes to know.
+async fn running_permission() -> Permission {
+    let now = || async { tokio::task::spawn_blocking(|| permission(false)).await.unwrap_or(Permission::Unknown) };
+    let mut state = now().await;
+    if state == Permission::Unknown {
+        // This starts it in the background, and needs no permission.
+        let _ = Command::new("/usr/bin/open").args(["-g", "-b", "com.apple.MobileSMS"]).status().await;
+        let start = tokio::time::Instant::now();
+        while state == Permission::Unknown && start.elapsed() < Duration::from_secs(15) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            state = now().await;
+        }
+    }
+    state
 }
 
 fn source(target: &Target, content: &Content) -> String {
@@ -150,11 +193,9 @@ fn explain(error: &str) -> ScriptError {
     let number = error.trim_end().rsplit_once('(').and_then(|(_, end)| end.trim_end_matches(')').parse::<i32>().ok());
     let refused = |why: &str| ScriptError::Refused(why.to_owned());
     match number {
-        Some(-1743) => refused(
-            "macOS does not let Petrel control Messages: allow it in System Settings, Privacy & Security, Automation",
-        ),
+        Some(-1743) => refused(NOT_ALLOWED),
         Some(-1728) => refused("Messages does not have this chat"),
-        Some(-600 | -10810) => refused("Messages is not running"),
+        Some(-600 | -10810) => refused(NOT_RUNNING),
         Some(-2740 | -2741) => refused("the script is not valid"),
         Some(-1712) => ScriptError::Unclear("Messages did not answer".to_owned()),
         Some(number) => ScriptError::Unclear(format!("Messages answered with error {number}")),

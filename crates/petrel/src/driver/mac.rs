@@ -44,6 +44,13 @@ impl Clock {
     }
 }
 
+pub fn on_console() -> bool {
+    let Some(session) = CGSessionCopyCurrentDictionary() else { return false };
+    // SAFETY: the keys are texts.
+    let session = unsafe { CFRetained::cast_unchecked::<CFDictionary<CFString, CFType>>(session) };
+    session.get(&CFString::from_str("kCGSSessionOnConsoleKey")).is_some_and(|value| is_true(&value) == Some(true))
+}
+
 #[derive(Clone)]
 pub struct AccessibilityElement {
     element: CFRetained<AXUIElement>,
@@ -241,10 +248,7 @@ impl System for ThisMac {
     }
 
     fn on_console(&self) -> bool {
-        let Some(session) = CGSessionCopyCurrentDictionary() else { return false };
-        // SAFETY: the keys are texts.
-        let session = unsafe { CFRetained::cast_unchecked::<CFDictionary<CFString, CFType>>(session) };
-        session.get(&CFString::from_str("kCGSSessionOnConsoleKey")).is_some_and(|value| is_true(&value) == Some(true))
+        on_console()
     }
 
     fn since_in_front(&self) -> Duration {

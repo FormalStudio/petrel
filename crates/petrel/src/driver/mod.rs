@@ -35,6 +35,14 @@ const FEATURES: [Feature; 13] = [
     Feature::DeleteChat,
 ];
 
+/// Whether the desktop of this user is the one on the display of the Mac.
+pub fn on_console() -> bool {
+    #[cfg(target_os = "macos")]
+    return mac::on_console();
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
 /// The driver of this Mac. It has to be made on the thread it is used on.
 #[cfg(target_os = "macos")]
 pub fn open() -> impl Driver {
