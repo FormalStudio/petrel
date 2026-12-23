@@ -1,0 +1,165 @@
+//! What the parts of the server share.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use petrel_proto::{Contact, ErrorCode, EventBody, Feature, FeatureState, Info, Link};
+use tokio::sync::Notify;
+
+use crate::act::Hands;
+use crate::chatdb::ChatDb;
+use crate::config::Paths;
+use crate::contacts::{AddressBook, Book};
+use crate::driver::Refusal;
+use crate::journal::Journal;
+
+pub struct App {
+    pub paths: Paths,
+    pub journal: Journal,
+    pub hands: Hands,
+    pub address_book: AddressBook,
+    pub macos: String,
+    pub token: String,
+    /// Something was queued.
+    pub outbox: Notify,
+    messages: PathBuf,
+    readers: Mutex<Vec<ChatDb>>,
+    link: RwLock<Link>,
+    book: RwLock<Arc<Book>>,
+}
+
+pub type Result<T> = std::result::Result<T, Refusal>;
+
+impl From<rusqlite::Error> for Refusal {
+    fn from(error: rusqlite::Error) -> Self {
+        tracing::error!(%error, "a database could not be read");
+        Self::new(ErrorCode::Internal, "a database on the Mac could not be read")
+    }
+}
+
+/// The lock of a value that is replaced whole: a panic elsewhere left nothing half done.
+macro_rules! get {
+    ($lock:expr) => {
+        $lock.unwrap_or_else(|poisoned| poisoned.into_inner())
+    };
+}
+
+impl App {
+    pub fn new(paths: Paths, journal: Journal, hands: Hands, token: String, macos: String) -> Arc<Self> {
+        Arc::new(Self {
+            messages: paths.messages(),
+            address_book: AddressBook::new(&paths.home),
+            paths,
+            journal,
+            hands,
+            macos,
+            token,
+            outbox: Notify::new(),
+            readers: Mutex::default(),
+            link: RwLock::default(),
+            book: RwLock::default(),
+        })
+    }
+
+    pub fn open_messages(&self) -> rusqlite::Result<ChatDb> {
+        ChatDb::open(&self.messages, &self.paths.home)
+    }
+
+    /// Reads the Messages database on a thread that may wait.
+    pub async fn read<T, F>(self: &Arc<Self>, read: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&ChatDb) -> rusqlite::Result<T> + Send + 'static,
+    {
+        let app = self.clone();
+        let read = tokio::task::spawn_blocking(move || {
+            let reader = get!(app.readers.lock()).pop();
+            let reader = reader.map_or_else(|| app.open_messages(), Ok)?;
+            let result = reader.snapshot(read);
+            // One that failed can be of a database that is gone.
+            if result.is_ok() {
+                let mut readers = get!(app.readers.lock());
+                if readers.len() < 4 {
+                    readers.push(reader);
+                }
+            }
+            result
+        });
+        read.await.map_err(|_| Refusal::new(ErrorCode::Internal, "reading stopped halfway"))?.map_err(Refusal::from)
+    }
+
+    pub fn link(&self) -> Link {
+        get!(self.link.read()).clone()
+    }
+
+    pub fn set_link(&self, link: Link) {
+        if !crate::link::is_same(&self.link(), &link) {
+            tracing::info!(connected = ?link.connected, protected = link.protected, "the connection to Apple changed");
+            *get!(self.link.write()) = link.clone();
+            self.journal.announce(EventBody::Link { link });
+        }
+    }
+
+    pub fn book(&self) -> Arc<Book> {
+        get!(self.book.read()).clone()
+    }
+
+    pub fn set_book(&self, book: Book) -> rusqlite::Result<()> {
+        let old = std::mem::replace(&mut *get!(self.book.write()), Arc::new(book));
+        // The first one is read at every start, and is no news.
+        if old.tag != 0 { self.journal.publish(EventBody::Contacts) } else { Ok(()) }
+    }
+
+    pub fn photo(&self, contact: &Contact) -> rusqlite::Result<Option<Vec<u8>>> {
+        self.address_book.photo(&contact.id)
+    }
+
+    pub async fn info(self: &Arc<Self>) -> Result<Info> {
+        let (account, row) = self.read(|db| Ok((db.account()?, db.last_row()?))).await?;
+        let (epoch, seq) = self.journal.position()?;
+        Ok(Info {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            macos: self.macos.clone(),
+            account,
+            epoch,
+            seq,
+            row,
+            link: self.link(),
+            features: self.features(),
+        })
+    }
+
+    fn features(&self) -> Vec<FeatureState> {
+        let on = |feature| FeatureState { feature, available: true, reason: None };
+        let script = [Feature::SendText, Feature::SendFile, Feature::NewChat, Feature::Schedule].map(on);
+        script.into_iter().chain(self.hands.features()).collect()
+    }
+
+    /// Refuses what this Mac cannot do now, with the reason.
+    pub fn need(&self, feature: Feature) -> Result<()> {
+        match self.features().into_iter().find(|state| state.feature == feature) {
+            Some(state) if state.available => Ok(()),
+            Some(FeatureState { reason: Some(reason), .. }) => Err(Refusal::new(ErrorCode::Unavailable, reason)),
+            _ => Err(Refusal::new(ErrorCode::Unavailable, "this Mac cannot do that")),
+        }
+    }
+}
+
+/// Waits until `done` gives something, looking again every 100 ms.
+pub async fn until<T, F, W>(limit: Duration, mut done: F) -> Result<Option<T>>
+where
+    F: FnMut() -> W,
+    W: Future<Output = Result<Option<T>>>,
+{
+    let end = tokio::time::Instant::now() + limit;
+    loop {
+        if let Some(found) = done().await? {
+            return Ok(Some(found));
+        }
+        if tokio::time::Instant::now() >= end {
+            return Ok(None);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}

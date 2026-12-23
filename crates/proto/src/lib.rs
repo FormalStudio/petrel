@@ -42,6 +42,9 @@ pub struct Info {
     pub account: Option<String>,
     pub epoch: String,
     pub seq: Seq,
+    /// The newest row of the Mac's message table.
+    #[serde(default)]
+    pub row: i64,
     pub link: Link,
     pub features: Vec<FeatureState>,
 }
@@ -118,6 +121,9 @@ pub struct Chat {
     pub pinned: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub muted: bool,
+    /// The guid of the attachment that is the group's picture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub photo: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub unread: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -365,8 +371,9 @@ pub struct Contact {
     pub id: String,
     pub name: String,
     pub addresses: Vec<String>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub photo: bool,
+    /// Another text for another picture. Absent when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub photo: Option<String>,
 }
 
 /// Everything a client needs to start, true as of `seq`: open the stream after it and nothing is missed.
@@ -377,11 +384,11 @@ pub struct Sync {
     pub chats: Vec<Chat>,
 }
 
-/// Newest first.
+/// Newest first, unless it was asked for with `after_row`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Page {
     pub messages: Vec<Message>,
-    /// Older messages exist, or newer ones when the page was asked for with `after`.
+    /// Older messages exist, or newer ones when the page was asked for with `after` or `after_row`.
     pub more: bool,
 }
 
@@ -413,6 +420,9 @@ pub enum EventBody {
         /// How long after its own date it reached the Mac, when that is over 30 seconds.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         late_ms: Option<Millis>,
+        /// The id of the send this message came from.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        send: Option<String>,
     },
     MessageChanged {
         message: Box<Message>,
@@ -429,6 +439,8 @@ pub enum EventBody {
         guid: String,
     },
     Contacts,
+    /// The list of scheduled messages is another one.
+    Scheduled,
     Send {
         send: Send,
     },
@@ -453,6 +465,7 @@ impl EventBody {
             Self::Chat { .. } => "chat",
             Self::ChatRemoved { .. } => "chat_removed",
             Self::Contacts => "contacts",
+            Self::Scheduled => "scheduled",
             Self::Send { .. } => "send",
             Self::Link { .. } => "link",
             Self::Typing { .. } => "typing",
@@ -562,6 +575,32 @@ pub struct Scheduled {
     pub chat: String,
     pub text: String,
     pub at: Millis,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NewWebhook {
+    pub url: String,
+    #[serde(default)]
+    pub events: Vec<String>,
+}
+
+/// The answer to a new webhook, and the only time its secret is told.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WebhookCreated {
+    #[serde(flatten)]
+    pub webhook: Webhook,
+    /// The key of the HMAC in `Petrel-Signature`.
+    pub secret: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Rename {
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Member {
+    pub address: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

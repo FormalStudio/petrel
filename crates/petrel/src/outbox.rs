@@ -1,0 +1,155 @@
+//! Hands the queued messages to Messages, one after the other.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use petrel_proto::{ErrorCode, NewMessage};
+
+use crate::app::{App, Result};
+use crate::config::private_folder;
+use crate::driver::{Action, Refusal};
+use crate::journal::{Job, Order, not_sent, now};
+use crate::script::{self, Content, ScriptError, Target};
+
+/// Finished files stay a day, so that a slow upload to Apple still finds them.
+const FILES_KEPT: Duration = Duration::from_secs(24 * 3600);
+
+pub async fn run(app: Arc<App>) {
+    let mut cleaned = None;
+    loop {
+        if let Err(error) = empty(&app).await {
+            tracing::error!(%error, "the outbox stopped");
+        }
+        if cleaned.is_none_or(|at: tokio::time::Instant| at.elapsed() > Duration::from_secs(3600)) {
+            cleaned = Some(tokio::time::Instant::now());
+            for folder in [app.paths.uploads(), app.paths.outgoing()] {
+                remove_old(&folder);
+            }
+            if let Err(error) = app.journal.forget_old_sends() {
+                tracing::error!(%error, "old sends could not be removed");
+            }
+        }
+        // The second is what a scheduled message can be late.
+        let _ = tokio::time::timeout(Duration::from_secs(1), app.outbox.notified()).await;
+    }
+}
+
+async fn empty(app: &Arc<App>) -> Result<()> {
+    app.journal.send_due(now())?;
+    while let Some(job) = app.journal.next_queued()? {
+        // Its own row can only come after the ones there are now.
+        let row = app.read(|db| db.last_row()).await?;
+        app.journal.hand_over(&job, row)?;
+        match hand(app, &job).await {
+            Ok(()) => {}
+            Err(Handing::Refused(reason)) => app.journal.finish(&job, not_sent(reason))?,
+            // Its row may still come. The watcher looks for it, and gives up after a minute.
+            Err(Handing::Unclear(reason)) => tracing::warn!(id = job.id, reason, "a send has no clear answer"),
+        }
+    }
+    Ok(())
+}
+
+enum Handing {
+    Refused(String),
+    Unclear(String),
+}
+
+impl From<ScriptError> for Handing {
+    fn from(error: ScriptError) -> Self {
+        match error {
+            ScriptError::Refused(reason) => Self::Refused(reason),
+            ScriptError::Unclear(reason) => Self::Unclear(reason),
+        }
+    }
+}
+
+impl From<Refusal> for Handing {
+    fn from(refusal: Refusal) -> Self {
+        match refusal.code {
+            // The driver stopped after it had begun.
+            ErrorCode::Failed | ErrorCode::Internal => Self::Unclear(refusal.message),
+            _ => Self::Refused(refusal.message),
+        }
+    }
+}
+
+async fn hand(app: &Arc<App>, job: &Job) -> std::result::Result<(), Handing> {
+    match &job.order {
+        Order::Chat { chat, message: NewMessage { reply_to: Some(target), text: Some(text), .. } } => {
+            let guid = target.message.clone();
+            let found = app.read(move |db| db.message(&guid)).await?;
+            let message = found
+                .filter(|message| message.chat == *chat)
+                .ok_or_else(|| Handing::Refused("the message to reply to is not in this chat".to_owned()))?;
+            Ok(app.hands.perform(Action::Reply { message, part: target.part, text: text.clone() }).await?)
+        }
+        Order::Chat { chat, message } => {
+            if let Some(upload) = &message.upload {
+                let name = message.name.as_deref().unwrap_or("file");
+                let file = place(app, upload, &job.id, name)
+                    .map_err(|error| Handing::Refused(format!("the file cannot be given to Messages: {error}")))?;
+                return Ok(script::send(Target::Chat(chat), Content::File(&file)).await?);
+            }
+            let text = message.text.as_deref().unwrap_or_default();
+            Ok(script::send(Target::Chat(chat), Content::Text(text)).await?)
+        }
+        Order::New { addresses, text } => match &addresses[..] {
+            [address] => Ok(script::send(Target::Address(address), Content::Text(text)).await?),
+            _ => {
+                let action = Action::Compose { addresses: addresses.clone(), text: text.clone() };
+                Ok(app.hands.perform(action).await?)
+            }
+        },
+    }
+}
+
+/// Puts an upload under its own name where Messages can read it.
+fn place(app: &App, upload: &str, id: &str, name: &str) -> anyhow::Result<PathBuf> {
+    private_folder(&app.paths.outgoing())?;
+    let folder = app.paths.outgoing().join(id);
+    private_folder(&folder)?;
+    let file = folder.join(name);
+    std::fs::copy(app.paths.uploads().join(upload), &file)?;
+    Ok(file)
+}
+
+fn remove_old(folder: &Path) {
+    let old = SystemTime::now() - FILES_KEPT;
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let Ok(data) = entry.metadata() else { continue };
+        if data.modified().is_ok_and(|modified| modified < old) {
+            let path = entry.path();
+            let removed = if data.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) };
+            if let Err(error) = removed {
+                tracing::warn!(%error, "an old file could not be removed");
+            }
+        }
+    }
+}
+
+/// An id is part of a path, so it may not say where else to go.
+pub fn is_id(id: &str) -> bool {
+    (1..=100).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+pub fn is_file_name(name: &str) -> bool {
+    (1..=200).contains(&name.len())
+        && !name.starts_with('.')
+        && !name.contains(['/', '\\', ':'])
+        && !name.contains(char::is_control)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_and_names_stay_in_their_folder() {
+        assert!(is_id("4F0C-1_a") && !is_id("..") && !is_id("a/b") && !is_id(""));
+        assert!(
+            is_file_name("Foto 1 (a).png") && !is_file_name("../a") && !is_file_name(".a") && !is_file_name("a\nb")
+        );
+    }
+}

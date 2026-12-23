@@ -39,7 +39,7 @@ enum Slot {
         name: Rc<[u8]>,
         parent: Option<usize>,
     },
-    CString(Rc<[u8]>),
+    CString,
     Object {
         class: usize,
         values: Vec<Value>,
@@ -249,8 +249,8 @@ impl Reader<'_> {
             NEW => {
                 let index = self.objects.len();
                 self.objects.push(Slot::Open);
-                let string = self.string()?;
-                self.objects[index] = Slot::CString(string);
+                self.string()?;
+                self.objects[index] = Slot::CString;
                 Ok(Value::Object(index))
             }
             head => Ok(Value::Object(self.reference(head)?)),
@@ -338,17 +338,14 @@ impl Reader<'_> {
         url.map_or(Attribute::Other, Attribute::Text)
     }
 
-    fn attributes(&self, value: &Value) -> Result<Vec<(String, Attribute)>> {
+    fn attributes(&self, value: &Value, budget: &mut usize) -> Result<Vec<(String, Attribute)>> {
         let Some(values) = self.instance(value, b"NSDictionary") else { return Ok(Vec::new()) };
         let mut found = Vec::new();
-        let mut size = 0;
         for pair in values.get(1..).unwrap_or_default().chunks_exact(2) {
             let Some(name) = self.text(&pair[0]) else { continue };
             let attribute = self.attribute(&pair[1]);
-            size += name.len() + attribute.text().map_or(0, str::len);
-            if size > 16 * self.data.len() {
-                return Err(Unreadable("too much in it"));
-            }
+            let size = 8 + name.len() + attribute.text().map_or(0, str::len);
+            *budget = budget.checked_sub(size).ok_or(Unreadable("too much in it"))?;
             found.push((name, attribute));
         }
         Ok(found)
@@ -369,7 +366,7 @@ impl Reader<'_> {
             // The first run with new attributes brings them, and later ones name them by number.
             let index = usize::try_from(*number - 1).map_err(|_| Unreadable("a bad run"))?;
             if index == known.len() {
-                known.push(Rc::new(self.attributes(values.next().ok_or(Unreadable("a bad run"))?)?));
+                known.push(Rc::new(self.attributes(values.next().ok_or(Unreadable("a bad run"))?, &mut budget)?));
             }
             let attributes = known.get(index).ok_or(Unreadable("a bad run"))?.clone();
             let size: usize = attributes.iter().map(|(_, value)| 8 + value.text().map_or(0, str::len)).sum();

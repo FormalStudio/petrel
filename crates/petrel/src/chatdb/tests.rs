@@ -136,12 +136,12 @@ fn search_reads_rich_text_too() {
         .unwrap();
     let db = fixture.open();
     let find = |search: Search| {
-        db.search(&Search { limit: 10, ..search }).unwrap().into_iter().map(|m| m.guid).collect::<Vec<_>>()
+        db.search(&Search { limit: 10, ..search }).unwrap().messages.into_iter().map(|m| m.guid).collect::<Vec<_>>()
     };
     assert_eq!(find(Search { text: "ávila".into(), ..Search::default() }), ["A"]);
     assert_eq!(find(Search { text: "HELLO".into(), ..Search::default() }), ["B"]);
     assert_eq!(find(Search::default()), ["B", "A"]);
-    assert_eq!(find(Search { from: Some(ANA.into()), ..Search::default() }), ["A"]);
+    assert_eq!(find(Search { from: vec![ANA.into()], ..Search::default() }), ["A"]);
     assert_eq!(find(Search { from_me: true, ..Search::default() }), ["B"]);
     assert_eq!(find(Search { until: Some(T), ..Search::default() }), ["A"]);
 }

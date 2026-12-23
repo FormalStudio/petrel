@@ -110,14 +110,17 @@ fn same_style(a: &Run, b: &Run) -> bool {
 /// Some of these come from other people, so what they may grow to is limited.
 fn dictionary(blob: Option<&[u8]>) -> Option<Dictionary> {
     let blob = blob?;
-    let mut budget = 16 * blob.len() + 65_536;
+    let mut budget = 64 * blob.len() + 65_536;
     let events = BinaryReader::new(std::io::Cursor::new(blob)).map_while(|event| {
         let size = match &event {
             Ok(Event::String(text)) => text.len(),
             Ok(Event::Data(data)) => data.len(),
+            // Room is made for all of it before the first entry is read, and arrays can overlap.
+            Ok(Event::StartArray(Some(length))) => usize::try_from(*length).ok()?.checked_mul(32)?,
+            Ok(Event::StartDictionary(Some(length))) => usize::try_from(*length).ok()?.checked_mul(64)?,
             _ => 0,
         };
-        budget = budget.checked_sub(size + 8)?;
+        budget = budget.checked_sub(size.checked_add(8)?)?;
         Some(event)
     });
     // Cut short, it does not end, and is refused.
@@ -227,10 +230,14 @@ fn preview(archive: &Archive, root: &Dictionary, files: &[String]) -> Option<Lin
     })
 }
 
-/// Whether the owner turned off alerts for a chat, from `chat.properties`.
-pub fn muted(properties: Option<&[u8]>) -> bool {
-    let flag = dictionary(properties).and_then(|mut properties| properties.remove("ignoreAlertsFlag"));
-    flag.is_some_and(|flag| flag.as_boolean().unwrap_or_else(|| flag.as_unsigned_integer().is_some_and(|n| n != 0)))
+/// Whether the owner turned off alerts for a chat, and the guid of its picture, from `chat.properties`.
+pub fn properties(blob: Option<&[u8]>) -> (bool, Option<String>) {
+    let mut properties = dictionary(blob).unwrap_or_default();
+    let photo = properties.remove("groupPhotoGuid").and_then(Value::into_string).filter(|guid| !guid.is_empty());
+    let muted = properties
+        .remove("ignoreAlertsFlag")
+        .is_some_and(|flag| flag.as_boolean().unwrap_or_else(|| flag.as_unsigned_integer().is_some_and(|n| n != 0)));
+    (muted, photo)
 }
 
 #[cfg(test)]
@@ -262,6 +269,25 @@ mod tests {
         data.extend([0; 6]);
         data.extend([1, 1]);
         data.extend((offsets.len() as u64).to_be_bytes());
+        data.extend(0u64.to_be_bytes());
+        data.extend(table.to_be_bytes());
+        assert!(dictionary(Some(&data)).is_none());
+    }
+
+    #[test]
+    fn arrays_that_overlap_are_refused() {
+        // Every byte of the body is a header of an array that says it goes on to the end.
+        let mut data = b"bplist00".to_vec();
+        let count = 200u8;
+        for _ in 0..count {
+            data.extend([0xaf, 0x11, 0x40, 0x00]);
+        }
+        data.resize(20_000, 1);
+        let table = data.len() as u64;
+        data.extend((0..count).map(|n| 8 + 4 * (n % 60)));
+        data.extend([0; 6]);
+        data.extend([1, 1]);
+        data.extend(u64::from(count).to_be_bytes());
         data.extend(0u64.to_be_bytes());
         data.extend(table.to_be_bytes());
         assert!(dictionary(Some(&data)).is_none());

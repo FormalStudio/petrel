@@ -1,4 +1,167 @@
+mod act;
+mod api;
+mod app;
+mod bench;
 mod chatdb;
+mod config;
+mod contacts;
+mod driver;
 mod journal;
+mod link;
+mod media;
+mod outbox;
+mod runner;
+mod script;
+mod stream;
 mod watch;
-fn main() {}
+mod webhooks;
+
+use std::net::{Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use axum_server::tls_rustls::RustlsConfig;
+use clap::{Parser, Subcommand};
+
+use crate::app::App;
+use crate::chatdb::ChatDb;
+use crate::config::{Identity, Paths, port};
+use crate::journal::Journal;
+
+/// An iMessage server for the Mac, with System Integrity Protection on.
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run the server. This is what happens without a command.
+    Serve,
+    /// Print the link that connects a client. It holds the token: treat it like a password.
+    Pair {
+        /// The name or address the client reaches this Mac by.
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// The Mac's connection to Apple.
+    Link {
+        #[command(subcommand)]
+        command: LinkCommand,
+    },
+    /// Measure the performance budget on a copy of this Mac's messages.
+    Bench,
+}
+
+#[derive(Subcommand)]
+enum LinkCommand {
+    /// Show whether it is up and how often it is kept alive.
+    Status,
+    /// Keep it alive behind routers that forget idle connections. Needs sudo.
+    Setup,
+    /// Take back what setup did. Needs sudo.
+    Undo,
+}
+
+fn main() -> Result<()> {
+    let command = Cli::parse().command.unwrap_or(Command::Serve);
+    match command {
+        Command::Link { command: LinkCommand::Status } => return link::print_status(),
+        Command::Link { command: LinkCommand::Setup } => return link::set_up(),
+        Command::Link { command: LinkCommand::Undo } => return link::undo(),
+        _ => {}
+    }
+    // SQLite makes files beside its database, and everything here is private.
+    // SAFETY: no other thread runs yet.
+    unsafe { libc::umask(0o077) };
+    let paths = Paths::new()?;
+    match command {
+        Command::Pair { host } => {
+            let config = paths.config()?;
+            let host = host.or_else(|| config.host.clone()).or_else(host_name).context("which --host?")?;
+            let host = if host.parse::<Ipv6Addr>().is_ok() { format!("[{host}]") } else { host };
+            println!("{}", Identity::load(&paths, &config)?.pairing(format!("{host}:{}", port(&config))));
+            Ok(())
+        }
+        Command::Bench => bench::run(&paths),
+        _ => {
+            let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+            tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
+            tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?.block_on(serve(paths))
+        }
+    }
+}
+
+fn host_name() -> Option<String> {
+    let output = std::process::Command::new("/bin/hostname").output().ok()?;
+    Some(String::from_utf8(output.stdout).ok()?.trim().to_owned()).filter(|name| !name.is_empty())
+}
+
+async fn serve(paths: Paths) -> Result<()> {
+    let config = paths.config()?;
+    let identity = Identity::load(&paths, &config)?;
+    // Before anything else, so that a missing permission is the one thing that is said.
+    ChatDb::open(&paths.messages(), &paths.home).with_context(|| {
+        format!(
+            "{} cannot be read. Give Petrel Full Disk Access in System Settings, Privacy & Security, and start it again",
+            paths.messages().display()
+        )
+    })?;
+    let journal = Journal::open(&paths.journal())?;
+    let hands = act::Hands::new(driver::new)?;
+    let macos = std::process::Command::new("/usr/bin/sw_vers").arg("-productVersion").output();
+    let macos = macos.map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned()).unwrap_or_default();
+    let tls = RustlsConfig::from_config(Arc::new(identity.tls()?));
+    let app = App::new(paths, journal, hands, identity.token.clone(), macos);
+    app.set_link(link::read());
+
+    let (stopped, has_stopped) = tokio::sync::oneshot::channel();
+    let watching = app.clone();
+    std::thread::Builder::new().name("watcher".into()).spawn(move || {
+        let _ = stopped.send(runner::run(&watching));
+    })?;
+    let linked = app.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            if let Ok(link) = tokio::task::spawn_blocking(link::read).await {
+                linked.set_link(link);
+            }
+            let cache = linked.paths.cache.clone();
+            let _ = tokio::task::spawn_blocking(move || media::trim(&cache, 1_000_000_000)).await;
+        }
+    });
+    let sending = tokio::spawn(outbox::run(app.clone()));
+    let client = webhook_client()?;
+    tokio::spawn(webhooks::run(app.clone(), client));
+
+    let address = config.listen.unwrap_or(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port(&config))));
+    tracing::info!(%address, version = env!("CARGO_PKG_VERSION"), "listening");
+    let server = axum_server::bind_rustls(address, tls).serve(api::router(app).into_make_service());
+    // launchd starts it again, which is better than a server that looks alive and sees nothing.
+    tokio::select! {
+        result = server => result.with_context(|| format!("{address} cannot be used")),
+        result = has_stopped => result.context("the watcher stopped")?.context("the watcher stopped"),
+        result = sending => result.context("the outbox stopped"),
+        _ = terminated() => Ok(()),
+    }
+}
+
+async fn terminated() {
+    use tokio::signal::unix::{SignalKind, signal};
+    match (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) {
+        (Ok(mut terminate), Ok(mut interrupt)) => {
+            tokio::select! { _ = terminate.recv() => {}, _ = interrupt.recv() => {} }
+        }
+        _ => std::future::pending().await,
+    }
+}
+
+fn webhook_client() -> Result<reqwest::Client> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let builder = reqwest::Client::builder().timeout(Duration::from_secs(10));
+    Ok(builder.redirect(reqwest::redirect::Policy::none()).user_agent("Petrel").build()?)
+}

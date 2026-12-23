@@ -46,20 +46,21 @@ Two things answer this:
 
 ### The ping
 
-`apsd` takes the limits of its ping from preferences. Its sandbox lets it read only its own domain and the
-global one, so they go in the global one of the system:
+`apsd` looks for the longest ping interval the network allows: it starts short and grows it for as long as
+nothing breaks. Behind these routers that ends in dead connections. One preference caps it. The sandbox of
+`apsd` lets it read only its own domain and the global one, so the cap goes in the global one of the system:
 
 ```sh
-sudo defaults write /Library/Preferences/.GlobalPreferences PCDefaultMinimumKeepAliveInterval -float 120
-sudo defaults write /Library/Preferences/.GlobalPreferences PCDefaultMaximumKeepAliveInterval -float 240
-sudo defaults write /Library/Preferences/.GlobalPreferences PCDefaultInitialKeepAliveInterval -float 240
+sudo defaults write /Library/Preferences/.GlobalPreferences PCForceDemoMaxHBI -int 240
 ```
 
-`apsd` reads them when it starts, so it has to restart once (`petrel link setup` does all of this, and
+`apsd` reads it when it starts, so it has to restart once (`petrel link setup` does all of this, and
 `petrel link undo` takes it back). A ping every four minutes stays under the idle limit of the routers
-we know of, and costs a few bytes. Apple documents none of this and may change it: `petrel link status`
-reads the interval `apsd` really uses from its log. The server never needs root. It runs without the
-setting, and `GET /v1/info` then says that the link is unprotected.
+we know of, and costs a few bytes. The limits that look more fitting, `PCDefaultMaximumKeepAliveInterval`
+and its siblings, do not work: `apsd` replaces them, and was at 378 s after a quarter of an hour. Apple
+documents none of this and may change it: `petrel link status` reads the interval `apsd` really uses from
+its log. The server never needs root. It runs without the setting, and `GET /v1/info` then says that the
+link is unprotected.
 
 ### Link health
 
@@ -96,9 +97,10 @@ The watcher sleeps on a kernel event for `chat.db-wal` and wakes on each write, 
 
 1. rows with a `ROWID` above the last one seen: new messages, whatever their date;
 2. the columns that can change (delivered, read, edited, unsent, error, body length, attachment
-   state) of the newest 2000 rows, and of any row whose delivered, read, edited or unsent date moved.
-   A digest per row says which changed. macOS has a `date_updated` column and leaves it empty.
-3. the read state and name of every chat, and its members.
+   state) of the newest 2000 rows, and once at every start of all of them. A digest per row says which
+   changed. macOS has a `date_updated` column and leaves it empty;
+3. whether a message left its chat, which is how macOS deletes one;
+4. the read state and name of every chat, and its members.
 
 A new row can appear before its body, its chat or its attachment. It is announced when it is
 complete, or after 2 s as it is, and announced again as a change when the rest arrives.
@@ -107,7 +109,7 @@ complete, or after 2 s as it is, and announced again as a change when the rest a
 
 Every event has a sequence number that only goes up and survives a restart. A client keeps the last
 number it handled and reconnects with it: it gets every event after that, then live ones, with
-nothing missing in between. The journal keeps 100 000 events. A client that was away for longer, or
+nothing missing in between. The journal keeps 20 000 events. A client that was away for longer, or
 that talks to a rebuilt journal (the `epoch` differs), is told to start over with `GET /v1/sync`.
 
 ### Sending
@@ -122,8 +124,10 @@ with it, so a repeated request never sends twice: it gets the state of the first
 | `sent` | Its row is in chat.db; the answer has the message |
 | `failed` | `reached` says `no` when it certainly was not sent, and `unknown` otherwise |
 
-Petrel never repeats a send by itself. After a crash, a send that was `handed` becomes `failed` with
-`reached: unknown`, unless its row is found.
+Petrel never repeats a send by itself. A send whose row does not show up within a minute, a crash in
+between included, becomes `failed` with `reached: unknown`. A client whose request got no answer asks with
+`GET /v1/sends/{id}`, or ends it with `DELETE /v1/sends/{id}`: an id the server has not seen is then closed,
+so a request that is still on its way is not sent either.
 
 ### The driver
 
@@ -140,7 +144,8 @@ System Settings. Its rules, in order of importance:
 3. **Say what happened.** Afterwards the result is read from chat.db. An action is done when the
    database says so.
 
-One action runs at a time.
+One action runs at a time. The Mac's session need not be the one on the display: somebody else can be
+using the Mac under their own account.
 
 ## Features
 
@@ -202,10 +207,11 @@ constant time.
 | `GET /v1/info` | Version, account, link health, features |
 | `GET /v1/sync` | Every chat with its last message, and the sequence number this is true for |
 | `GET /v1/chats/{chat}` | One chat |
-| `GET /v1/chats/{chat}/messages?before=&after=&around=&limit=` | A page, newest first. `before` and `after` are positions, not dates |
+| `GET /v1/chats/{chat}/messages?before=&after=&around=&limit=` | A page, newest first. `before` and `after` are positions, `around` is the guid of a message |
 | `GET /v1/messages/{message}` | One message |
 | `GET /v1/messages?guids=` | Up to 200 messages by guid |
-| `GET /v1/search?q=&chat=&from=&has=&since=&until=&limit=` | Newest first |
+| `GET /v1/messages?after_row=&limit=` | A page of every chat in the order messages reached the Mac, oldest first |
+| `GET /v1/search?q=&chat=&from=&has=&since=&until=&before=&limit=` | A page, newest first. `chat` and `from` take several values with commas between them, and `from=me` is the owner. `has` is `image`, `video`, `audio`, `file` or `link` |
 | `GET /v1/attachments/{attachment}?as=original\|web&size=` | The file, with ranges. `web` turns HEIC into JPEG and CAF into M4A; `size` is the longest side in pixels |
 | `GET /v1/contacts` | Names and addresses, with an `ETag` |
 | `GET /v1/contacts/{contact}/photo` | |
@@ -221,17 +227,25 @@ them. It is opaque to clients.
 | `POST /v1/chats` | `{id, addresses, text}` |
 | `PUT /v1/uploads/{id}` | A file, to be named in a send |
 | `GET /v1/sends/{id}` | The state of a send |
-| `POST /v1/messages/{message}/reaction` | `{reaction, part, on}` |
+| `DELETE /v1/sends/{id}` | Closes the id, unless something was already sent under it |
+| `POST /v1/messages/{message}/reaction` | `{kind, emoji, part, on}` |
 | `POST /v1/messages/{message}/edit` | `{part, text}` |
 | `POST /v1/messages/{message}/unsend` | `{part}` |
 | `POST /v1/messages/{message}/notify` | |
 | `POST /v1/chats/{chat}/read` | `{read}` |
 | `POST /v1/chats/{chat}/typing` | `{typing}` |
+| `PUT /v1/chats/{chat}/name` | `{name}` |
+| `POST /v1/chats/{chat}/members`, `DELETE /v1/chats/{chat}/members/{address}` | `{address}` |
+| `POST /v1/chats/{chat}/leave`, `DELETE /v1/chats/{chat}` | |
 | `GET`, `POST /v1/scheduled`, `DELETE /v1/scheduled/{id}` | `{id, chat, text, at}` |
 | `GET`, `POST /v1/webhooks`, `DELETE /v1/webhooks/{id}` | `{url, events}` |
 
 A send waits up to 30 s for its row and answers `200` with the message. When that takes longer the
-answer is `202` with the state so far, and the rest comes over the stream.
+answer is `202` with the state so far, and the rest comes over the stream. A send that failed is an answer
+like any other. An error means that nothing was written down.
+
+Reactions, edits and the like answer with the message or chat as it is afterwards, once chat.db shows the
+result.
 
 Errors are `{error: {code, message}}`. `message` is written for a person. The codes are listed in
 `proto::ErrorCode`; `unavailable` means the feature is off on this Mac, `busy` that a person is
@@ -250,12 +264,13 @@ events, each `{"seq", "type", …}`:
 
 | Type | When |
 | --- | --- |
-| `message` | A new message. `late_ms` is how long after its own date it reached the Mac, when over 30 s |
+| `message` | A new message. `late_ms` is how long after its own date it reached the Mac, when over 30 s. `send` is the id of the send it came from |
 | `message_changed` | Delivered, read, edited, unsent, reacted to, or its attachment arrived |
 | `message_removed` | Deleted on the Mac |
 | `chat` | A chat is new or changed, read state included |
 | `chat_removed` | |
 | `contacts` | The address book changed |
+| `scheduled` | The list of scheduled messages changed |
 | `send` | A send changed state |
 | `link` | The connection to Apple went down or came back. Not numbered |
 | `typing` | Not numbered: it means nothing later |
@@ -269,12 +284,14 @@ its last number.
 ### Webhooks
 
 A `POST` of the event as JSON for each numbered event of the types asked for, signed with
-`Petrel-Signature: sha256=<HMAC of the body>`. Repeated with growing pauses for a day, in order per hook.
+`Petrel-Signature: sha256=<HMAC-SHA256 of the body>`. The key is the `secret` in the answer that made the
+webhook, and is told only there. Repeated with growing pauses for a day, in order per hook.
 
 ## Storage and permissions
 
 Everything of Petrel's is in `~/Library/Application Support/Petrel`: `config.toml`, `token`,
-`cert.pem`, `key.pem` (mode 0600) and `petrel.db`. Uploads are deleted a day after their send.
+`identity.pem`, `petrel.db`, uploads and converted files. Only the owner can read any of it. Uploads are
+deleted after a day.
 
 | Permission | For | Without it |
 | --- | --- | --- |

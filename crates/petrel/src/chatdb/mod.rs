@@ -57,13 +57,16 @@ pub struct Known {
 #[derive(Clone, Debug, Default)]
 pub struct Search {
     pub text: String,
-    pub chat: Option<String>,
-    pub from: Option<String>,
+    /// Any of these. Empty means all.
+    pub chats: Vec<String>,
+    pub from: Vec<String>,
+    /// The owner's too.
     pub from_me: bool,
     /// `image`, `video`, `audio`, `file` or `link`.
     pub has: Option<String>,
     pub since: Option<Millis>,
     pub until: Option<Millis>,
+    pub before: Option<Position>,
     pub limit: u32,
 }
 
@@ -408,6 +411,7 @@ impl ChatDb {
             let newest = if with_last { last.query_row([id], |row| row.get(0)).optional()? } else { None };
             let identifier = row.get::<_, Option<String>>(2)?.unwrap_or_default();
             let group_id = row.get::<_, Option<String>>(3)?.filter(|_| is_group);
+            let (muted, photo) = decode::properties(properties.as_deref());
             let pinned = pins.contains(&identifier) || group_id.as_ref().is_some_and(|id| pins.contains(id));
             chats.push((
                 newest,
@@ -421,7 +425,8 @@ impl ChatDb {
                     members: members.remove(&id).unwrap_or_default(),
                     archived: row.get::<_, Option<bool>>(7)?.unwrap_or(false),
                     pinned,
-                    muted: decode::muted(properties.as_deref()),
+                    muted,
+                    photo,
                     unread: unread.remove(&id).unwrap_or(0),
                     last_message: None,
                 },
@@ -487,7 +492,7 @@ impl ChatDb {
     }
 
     /// Newest first. The text is compared without regard to case, in the rich copy where there is no plain one.
-    pub fn search(&self, search: &Search) -> Result<Vec<Message>> {
+    pub fn search(&self, search: &Search) -> Result<Page> {
         let has = match search.has.as_deref() {
             Some(kind @ ("image" | "video" | "audio")) => format!("AND {ATTACHED} AND a.mime_type LIKE '{kind}/%')"),
             Some("file") => format!(
@@ -497,23 +502,36 @@ impl ChatDb {
             Some("link") => "AND m.balloon_bundle_id = 'com.apple.messages.URLBalloonProvider'".to_owned(),
             _ => String::new(),
         };
+        let chats = if search.chats.is_empty() { "" } else { "AND c.guid IN rarray(?1)" };
+        let from = if search.from.is_empty() && !search.from_me {
+            ""
+        } else {
+            "AND (m.is_from_me = 0 AND h.id IN rarray(?2) OR m.is_from_me = 1 AND ?3)"
+        };
+        // What is not limited is named all the same, or the numbers of the parameters would not fit.
         let sql = format!(
-            "SELECT m.ROWID, m.text, m.attributedBody FROM {FROM} WHERE {SHOWN} AND m.item_type = 0 \
-             AND (?1 IS NULL OR c.guid = ?1) AND (?2 IS NULL OR h.id = ?2 AND m.is_from_me = 0) \
-             AND (?3 = 0 OR m.is_from_me = 1) AND m.date > ?4 AND m.date <= ?5 {has} ORDER BY m.date DESC"
+            "SELECT m.ROWID, m.text, m.attributedBody FROM {FROM} WHERE {SHOWN} AND m.item_type = 0 {chats} {from} \
+             AND m.date > ?4 AND m.date <= ?5 AND (m.date, m.ROWID) < (?6, ?7) {has} \
+             AND (?1 IS NULL OR 1) AND (?2 IS NULL OR 1) AND (?3 IS NULL OR 1) ORDER BY m.date DESC, m.ROWID DESC"
         );
         let wanted = search.text.to_lowercase();
+        let (date, row) = match search.before {
+            Some(at) => (self.exact(at, false)?, at.row),
+            None => (i64::MAX, i64::MAX),
+        };
         let mut statement = self.db.prepare_cached(&sql)?;
-        let mut rows = statement.query(params![
-            search.chat,
-            search.from,
+        let mut rows = statement.query((
+            list(search.chats.iter().cloned()),
+            list(search.from.iter().cloned()),
             search.from_me,
             search.since.map_or(i64::MIN, to_apple),
             search.until.map_or(i64::MAX, to_apple),
-        ])?;
+            date,
+            row,
+        ))?;
         let mut found = Vec::new();
         while let Some(row) = rows.next()? {
-            if found.len() >= search.limit as usize {
+            if found.len() > search.limit as usize {
                 break;
             }
             let matches = wanted.is_empty()
@@ -528,9 +546,19 @@ impl ChatDb {
                 found.push(row.get::<_, i64>(0)?);
             }
         }
-        let mut messages = self.messages_by_row(found.iter().copied())?;
-        messages.sort_by_key(|message| std::cmp::Reverse(message.position()));
-        Ok(messages)
+        let more = found.len() > search.limit as usize;
+        found.truncate(search.limit as usize);
+        let mut messages: HashMap<i64, Message> =
+            self.messages_by_row(found.iter().copied())?.into_iter().map(|m| (m.row, m)).collect();
+        Ok(Page { messages: found.iter().filter_map(|row| messages.remove(row)).collect(), more })
+    }
+
+    /// In the order they arrived on the Mac, oldest first.
+    pub fn after_row(&self, row: i64, limit: u32) -> Result<Page> {
+        let mut messages = self.messages("m.ROWID > ?1 ORDER BY m.ROWID LIMIT ?2", [row, i64::from(limit) + 1])?;
+        let more = messages.len() > limit as usize;
+        messages.truncate(limit as usize);
+        Ok(Page { messages, more })
     }
 
     // What the watcher asks

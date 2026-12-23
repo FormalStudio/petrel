@@ -67,7 +67,15 @@ impl Watcher {
     pub fn tick(&mut self, journal: &Journal, now: Instant) -> anyhow::Result<()> {
         let window = if self.starting { u32::MAX } else { WINDOW };
         let Self { db, state, pending, starting } = self;
-        let (change, events) = db.snapshot(|db| read(db, state, pending, window, *starting, now))?;
+        let (change, mut events) = db.snapshot(|db| read(db, state, pending, window, *starting, now))?;
+        let mut open = journal.handed()?;
+        for event in &mut events {
+            if let EventBody::Message { message, send, .. } = event
+                && let Some(at) = open.iter().position(|job| is_of(job, message))
+            {
+                *send = Some(open.remove(at).id);
+            }
+        }
         if !events.is_empty() || change.is_news(state) {
             journal.watch(&change, events)?;
             change.apply(state);
@@ -77,11 +85,11 @@ impl Watcher {
     }
 
     /// Finds the rows of the sends that were handed to Messages.
-    fn confirm(&self, journal: &Journal) -> anyhow::Result<()> {
+    pub fn confirm(&self, journal: &Journal) -> anyhow::Result<()> {
         for job in journal.handed()? {
             let chat = match &job.order {
                 Order::Chat { chat, .. } => Some(chat.as_str()),
-                Order::Address { .. } => None,
+                Order::New { .. } => None,
             };
             let mut found = None;
             for message in self.db.sent_after(chat, job.after_row)? {
@@ -102,10 +110,22 @@ impl Watcher {
 
 /// Whether `message` is what `job` sent.
 fn is_of(job: &Job, message: &Message) -> bool {
+    if !message.from_me || message.row <= job.after_row {
+        return false;
+    }
     let (text, name) = match &job.order {
-        Order::Chat { message, .. } => (message.text.as_deref(), message.name.as_deref()),
-        Order::Address { address, text } => {
-            if !message.chat.ends_with(&format!(";-;{address}")) {
+        Order::Chat { chat, message: new } => {
+            if message.chat != *chat {
+                return false;
+            }
+            (new.text.as_deref(), new.name.as_deref())
+        }
+        Order::New { addresses, text } => {
+            let there = match &addresses[..] {
+                [address] => message.chat.ends_with(&format!(";-;{address}")),
+                _ => message.chat.contains(";+;"),
+            };
+            if !there {
                 return false;
             }
             (Some(text.as_str()), None)
@@ -157,7 +177,7 @@ fn read(
         if let Some(message) = shown.remove(&arrival.row) {
             let late = crate::journal::now() - message.date;
             let late_ms = (!starting && late > LATE).then_some(late);
-            events.push(EventBody::Message { message: Box::new(message), late_ms });
+            events.push(EventBody::Message { message: Box::new(message), late_ms, send: None });
         } else if arrival.reaction
             && let Some(row) = db.reaction_at(arrival.row)?
             && let Some(message) = db.message(&row.target)?
@@ -295,7 +315,9 @@ mod tests {
         let mut setup = Setup::new();
         setup.say("LATE", Some("sorry"), Some(1), millis() - 188_000);
         let events = setup.tick();
-        let [EventBody::Message { message, late_ms: Some(late) }] = &events[..] else { panic!("{events:?}") };
+        let [EventBody::Message { message, late_ms: Some(late), send: None }] = &events[..] else {
+            panic!("{events:?}")
+        };
         assert_eq!(message.guid, "LATE");
         assert!((188_000..200_000).contains(late));
         assert!(setup.tick().is_empty());
@@ -360,7 +382,8 @@ mod tests {
             setup.journal.hand_over(&job, 1).unwrap();
         }
         setup.say("A", Some("ok"), None, millis());
-        setup.tick();
+        let events = setup.tick();
+        assert!(events.iter().any(|event| matches!(event, EventBody::Message { send: Some(id), .. } if id == "1")));
         let state = |id| setup.journal.send(id).unwrap().unwrap().state;
         assert!(matches!(state("1"), SendState::Sent { message } if message.guid == "A"));
         assert_eq!(state("2"), SendState::Handed);

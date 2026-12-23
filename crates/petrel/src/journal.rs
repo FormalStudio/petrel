@@ -31,8 +31,15 @@ pub struct Frame {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Order {
-    Chat { chat: String, message: NewMessage },
-    Address { address: String, text: String },
+    Chat {
+        chat: String,
+        message: NewMessage,
+    },
+    /// To one address, or to a new group.
+    New {
+        addresses: Vec<String>,
+        text: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -258,6 +265,16 @@ impl Journal {
         Ok(json.and_then(|json| serde_json::from_str(&json).ok()))
     }
 
+    /// Makes sure that nothing is sent under this id any more. A request that comes later finds it failed.
+    pub fn close(&self, id: &str) -> Result<Send> {
+        let state = not_sent("it was given up before it arrived");
+        let send = Send { id: id.to_owned(), chat: None, state };
+        // `null` is no order: whatever comes under this id gets this answer.
+        let sql = "INSERT OR IGNORE INTO sends (id, job, send, state, created) VALUES (?1, 'null', ?2, 'failed', ?3)";
+        self.lock().execute(sql, params![id, to_json(&send), now()])?;
+        Ok(self.send(id)?.unwrap_or(send))
+    }
+
     pub fn next_queued(&self) -> Result<Option<Job>> {
         let sql = "SELECT id, job, handed_at, after_row FROM sends WHERE state = 'queued' ORDER BY number LIMIT 1";
         self.lock().query_row(sql, [], job).optional()
@@ -315,14 +332,14 @@ impl Journal {
     // Later
 
     pub fn schedule(&self, entry: &Scheduled) -> Result<bool> {
-        let db = self.lock();
-        let sql = "SELECT EXISTS (SELECT 1 FROM sends WHERE id = ?1)";
-        if db.query_row(sql, [&entry.id], |row| row.get(0))? {
+        if self.send(&entry.id)?.is_some() {
             return Ok(false);
         }
         let sql = "INSERT INTO scheduled VALUES (?1, ?2, ?3, ?4) ON CONFLICT (id) DO UPDATE SET \
                    chat = excluded.chat, text = excluded.text, at = excluded.at";
-        db.execute(sql, params![entry.id, entry.chat, entry.text, entry.at])?;
+        self.record(vec![EventBody::Scheduled], |db| {
+            db.execute(sql, params![entry.id, entry.chat, entry.text, entry.at]).map(drop)
+        })?;
         Ok(true)
     }
 
@@ -337,7 +354,11 @@ impl Journal {
     }
 
     pub fn unschedule(&self, id: &str) -> Result<bool> {
-        Ok(self.lock().execute("DELETE FROM scheduled WHERE id = ?1", [id])? > 0)
+        let removed = self.lock().execute("DELETE FROM scheduled WHERE id = ?1", [id])? > 0;
+        if removed {
+            self.publish(EventBody::Scheduled)?;
+        }
+        Ok(removed)
     }
 
     /// Turns what is due into sends, in one step: a crash neither loses one nor sends it twice.
@@ -354,6 +375,10 @@ impl Journal {
             transaction.execute("DELETE FROM scheduled WHERE id = ?1", [id])?;
         }
         transaction.commit()?;
+        drop(db);
+        if !due.is_empty() {
+            self.publish(EventBody::Scheduled)?;
+        }
         Ok(due.len())
     }
 
@@ -395,14 +420,15 @@ fn accept(db: &Transaction, id: &str, order: &Order) -> Result<Accepted> {
         .query_row("SELECT job, send FROM sends WHERE id = ?1", [id], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()?;
     if let Some((job, send)) = known {
-        return Ok(match (serde_json::from_str::<Order>(&job), serde_json::from_str(&send)) {
-            (Ok(known), Ok(send)) if known == *order => Accepted::Repeated(Box::new(send)),
+        return Ok(match (serde_json::from_str::<Option<Order>>(&job), serde_json::from_str(&send)) {
+            (Ok(None), Ok(send)) => Accepted::Repeated(Box::new(send)),
+            (Ok(Some(known)), Ok(send)) if known == *order => Accepted::Repeated(Box::new(send)),
             _ => Accepted::Conflict,
         });
     }
     let chat = match order {
         Order::Chat { chat, .. } => Some(chat.clone()),
-        Order::Address { .. } => None,
+        Order::New { .. } => None,
     };
     let send = Send { id: id.to_owned(), chat, state: SendState::Queued };
     db.execute(
@@ -428,7 +454,7 @@ fn to_json(value: &impl Serialize) -> String {
 }
 
 fn name(stored: &str) -> &'static str {
-    ["message", "message_changed", "message_removed", "chat", "chat_removed", "contacts", "send"]
+    ["message", "message_changed", "message_removed", "chat", "chat_removed", "contacts", "scheduled", "send"]
         .into_iter()
         .find(|name| *name == stored)
         .unwrap_or("unknown")
@@ -465,6 +491,17 @@ mod tests {
         assert!(journal.handed().unwrap().is_empty());
         let Accepted::Repeated(send) = journal.accept("1", &order("hi")).unwrap() else { panic!() };
         assert_eq!(send.state, maybe_sent("crash"));
+    }
+
+    #[test]
+    fn a_send_that_was_given_up_is_not_sent_when_it_arrives_after_all() {
+        let journal = Journal::open(Path::new(":memory:")).unwrap();
+        assert!(matches!(journal.close("1").unwrap().state, SendState::Failed { reached: Reached::No, .. }));
+        let Accepted::Repeated(send) = journal.accept("1", &order("hi")).unwrap() else { panic!() };
+        assert!(matches!(send.state, SendState::Failed { reached: Reached::No, .. }));
+        assert!(journal.next_queued().unwrap().is_none());
+        journal.accept("2", &order("hi")).unwrap();
+        assert_eq!(journal.close("2").unwrap().state, SendState::Queued);
     }
 
     #[test]
