@@ -1,0 +1,342 @@
+//! The Mac the driver works on, through the Accessibility API.
+
+use std::cell::Cell;
+use std::ffi::c_void;
+use std::fs::File;
+use std::mem::MaybeUninit;
+use std::path::Path;
+use std::ptr::{self, NonNull};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use objc2::rc::autoreleasepool;
+use objc2_app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
+#[allow(deprecated)]
+use objc2_application_services::{
+    AXError, AXIsProcessTrustedWithOptions, AXUIElement, AXValue, AXValueType, GetFrontProcess, GetProcessPID,
+};
+use objc2_core_foundation::{
+    CFArray, CFBoolean, CFDictionary, CFNumber, CFPreferencesAppSynchronize, CFPreferencesCopyAppValue, CFRetained,
+    CFString, CFType, CGRect, ConcreteType,
+};
+use objc2_core_graphics::{
+    CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventType, CGSessionCopyCurrentDictionary,
+};
+use objc2_foundation::{NSArray, NSDate, NSDateFormatter, NSDateFormatterStyle, NSString, NSTimeZone, NSURL};
+
+use super::system::{Element, Key, NoDiskAccess, Read, Rect, System, Unreadable};
+
+const MESSAGES: &str = "com.apple.MobileSMS";
+/// Messages answers in a few milliseconds, or is stuck.
+const ANSWER: f32 = 1.0;
+
+#[derive(Clone)]
+struct Clock {
+    start: Instant,
+    stop: Rc<Cell<Duration>>,
+}
+
+impl Clock {
+    fn is_over(&self) -> bool {
+        self.start.elapsed() >= self.stop.get()
+    }
+}
+
+#[derive(Clone)]
+pub struct AccessibilityElement {
+    element: CFRetained<AXUIElement>,
+    clock: Clock,
+}
+
+impl PartialEq for AccessibilityElement {
+    fn eq(&self, other: &Self) -> bool {
+        self.element == other.element
+    }
+}
+
+impl AccessibilityElement {
+    fn read(&self, attribute: &str) -> Read<Option<CFRetained<CFType>>> {
+        if self.clock.is_over() {
+            return Err(Unreadable);
+        }
+        let mut value: *const CFType = ptr::null();
+        // SAFETY: the pointer is valid, and what is written there is ours to release.
+        let (error, value) = unsafe {
+            let error = self.element.copy_attribute_value(&CFString::from_str(attribute), NonNull::from(&mut value));
+            (error, NonNull::new(value.cast_mut()).map(|value| CFRetained::from_raw(value)))
+        };
+        match error {
+            AXError::Success => Ok(value),
+            AXError::NoValue | AXError::AttributeUnsupported => Ok(None),
+            _ => Err(Unreadable),
+        }
+    }
+}
+
+impl Element for AccessibilityElement {
+    fn text(&self, attribute: &str) -> Read<String> {
+        let value = self.read(attribute)?;
+        Ok(value.and_then(|value| Some(value.downcast_ref::<CFString>()?.to_string())).unwrap_or_default())
+    }
+
+    fn flag(&self, attribute: &str) -> Read<Option<bool>> {
+        Ok(self.read(attribute)?.and_then(|value| is_true(&value)))
+    }
+
+    fn elements(&self, attribute: &str) -> Read<Vec<Self>> {
+        let Some(value) = self.read(attribute)? else { return Ok(vec![]) };
+        let wrapped = |element| Self { element, clock: self.clock.clone() };
+        Ok(match value.downcast::<AXUIElement>() {
+            Ok(element) => vec![wrapped(element)],
+            Err(value) => list::<AXUIElement>(&value).into_iter().map(wrapped).collect(),
+        })
+    }
+
+    fn frame(&self) -> Read<Rect> {
+        let value = self.read("AXFrame")?.ok_or(Unreadable)?;
+        let mut frame = CGRect::default();
+        let value = value.downcast_ref::<AXValue>().ok_or(Unreadable)?;
+        // SAFETY: the pointer is to the type that is asked for.
+        if !unsafe { value.value(AXValueType::CGRect, NonNull::from(&mut frame).cast::<c_void>()) } {
+            return Err(Unreadable);
+        }
+        Ok(Rect { x: frame.origin.x, y: frame.origin.y, width: frame.size.width, height: frame.size.height })
+    }
+
+    fn actions(&self) -> Read<Vec<String>> {
+        if self.clock.is_over() {
+            return Err(Unreadable);
+        }
+        let mut names: *const CFArray = ptr::null();
+        // SAFETY: the pointer is valid, and what is written there is ours to release.
+        let (error, names) = unsafe {
+            let error = self.element.copy_action_names(NonNull::from(&mut names));
+            (error, NonNull::new(names.cast_mut()).map(|names| CFRetained::from_raw(names)))
+        };
+        match (error, names) {
+            (AXError::Success, Some(names)) => {
+                Ok(list::<CFString>(&names).iter().map(|name| name.to_string()).collect())
+            }
+            (AXError::Success | AXError::NoValue | AXError::ActionUnsupported, _) => Ok(vec![]),
+            _ => Err(Unreadable),
+        }
+    }
+
+    fn perform(&self, action: &str) -> bool {
+        // SAFETY: no pointers are passed.
+        !self.clock.is_over() && unsafe { self.element.perform_action(&CFString::from_str(action)) } == AXError::Success
+    }
+
+    fn write(&self, value: &str) -> bool {
+        let (attribute, value) = (CFString::from_str("AXValue"), CFString::from_str(value));
+        // SAFETY: a text is what the value of a field is.
+        !self.clock.is_over() && unsafe { self.element.set_attribute_value(&attribute, &value) } == AXError::Success
+    }
+}
+
+/// Whatever of that type is in an array.
+fn list<T: ConcreteType>(value: &CFType) -> Vec<CFRetained<T>> {
+    let Some(array) = value.downcast_ref::<CFArray>() else { return vec![] };
+    // SAFETY: the arrays of the Accessibility API and of preferences hold objects.
+    let array = unsafe { &*ptr::from_ref(array).cast::<CFArray<CFType>>() };
+    array.iter().filter_map(|value| value.downcast::<T>().ok()).collect()
+}
+
+fn is_true(value: &CFType) -> Option<bool> {
+    let flag = value.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool);
+    flag.or_else(|| Some(value.downcast_ref::<CFNumber>()?.as_i64()? != 0))
+}
+
+pub struct ThisMac {
+    clock: Clock,
+    /// When Messages was last seen in front.
+    in_front: Arc<Mutex<Option<Instant>>>,
+}
+
+impl ThisMac {
+    pub fn new() -> Self {
+        // SAFETY: no pointers are passed. On this element the time counts for all of them.
+        unsafe { AXUIElement::new_system_wide().set_messaging_timeout(ANSWER) };
+        let in_front: Arc<Mutex<Option<Instant>>> = Arc::default();
+        let seen = Arc::downgrade(&in_front);
+        thread::spawn(move || {
+            while let Some(seen) = seen.upgrade() {
+                if autoreleasepool(|_| messages_pid().is_some_and(|pid| Some(pid) == front_pid())) {
+                    *seen.lock().unwrap() = Some(Instant::now());
+                }
+                drop(seen);
+                thread::sleep(Duration::from_secs(1));
+            }
+        });
+        Self { clock: Clock { start: Instant::now(), stop: Rc::new(Cell::new(Duration::MAX)) }, in_front }
+    }
+}
+
+fn messages_pid() -> Option<libc::pid_t> {
+    let running = NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(MESSAGES));
+    running.firstObject().map(|app| app.processIdentifier()).filter(|pid| *pid > 0)
+}
+
+/// What NSWorkspace says is in front does not change in a program without a main run loop.
+#[allow(deprecated)]
+fn front_pid() -> Option<libc::pid_t> {
+    let mut process = MaybeUninit::zeroed();
+    let mut pid = 0;
+    // SAFETY: both pointers are valid, and zeroes are a serial number.
+    let found =
+        unsafe { GetFrontProcess(process.as_mut_ptr()) == 0 && GetProcessPID(process.as_ptr(), &raw mut pid) == 0 };
+    found.then_some(pid)
+}
+
+fn preference(key: &str) -> Option<CFRetained<CFType>> {
+    let app = CFString::from_str(MESSAGES);
+    CFPreferencesAppSynchronize(&app);
+    CFPreferencesCopyAppValue(&CFString::from_str(key), &app)
+}
+
+impl System for ThisMac {
+    type Element = AccessibilityElement;
+
+    fn allowed(&self) -> bool {
+        // Since macOS 27.3 access can be to one app instead of all of them.
+        // SAFETY: the symbol is a constant CFString where there is one.
+        let target = unsafe {
+            let target = libc::dlsym(libc::RTLD_DEFAULT, c"kAXTrustedCheckOptionTargetBundleIdentifier".as_ptr());
+            target.cast::<&CFString>().as_ref()
+        };
+        let options = target.map(|key| CFDictionary::from_slices(&[*key], &[&*CFString::from_str(MESSAGES)]));
+        // SAFETY: the option is a text, as it has to be.
+        unsafe { AXIsProcessTrustedWithOptions(options.as_ref().map(|options| options.as_opaque())) }
+    }
+
+    fn permission_list(&self) -> &'static str {
+        if objc2::available!(macos = 27.3) { "System & App Protection Override" } else { "Accessibility" }
+    }
+
+    fn is_running(&self) -> bool {
+        autoreleasepool(|_| messages_pid().is_some())
+    }
+
+    fn in_english(&self) -> bool {
+        let languages = preference("AppleLanguages").map(|value| list::<CFString>(&value)).unwrap_or_default();
+        languages.first().is_some_and(|language| language.to_string().starts_with("en"))
+    }
+
+    fn messages(&self) -> Option<AccessibilityElement> {
+        let pid = autoreleasepool(|_| messages_pid())?;
+        // SAFETY: no pointers are passed.
+        Some(AccessibilityElement { element: unsafe { AXUIElement::new_application(pid) }, clock: self.clock.clone() })
+    }
+
+    fn preference(&self, key: &str) -> Result<Option<String>, NoDiskAccess> {
+        if let Some(value) = preference(key) {
+            return Ok(value.downcast_ref::<CFString>().map(|text| text.to_string()));
+        }
+        // Trying to open it is also what puts Petrel in the list in System Settings.
+        let home = std::env::var_os("HOME").unwrap_or_default();
+        let file = Path::new(&home).join(format!("Library/Preferences/{MESSAGES}.plist"));
+        File::open(file).map(|_| None).map_err(|_| NoDiskAccess)
+    }
+
+    fn on_console(&self) -> bool {
+        let Some(session) = CGSessionCopyCurrentDictionary() else { return false };
+        // SAFETY: the keys are texts.
+        let session = unsafe { CFRetained::cast_unchecked::<CFDictionary<CFString, CFType>>(session) };
+        session.get(&CFString::from_str("kCGSSessionOnConsoleKey")).is_some_and(|value| is_true(&value) == Some(true))
+    }
+
+    fn since_in_front(&self) -> Duration {
+        self.in_front.lock().unwrap().map_or(Duration::MAX, |seen| seen.elapsed())
+    }
+
+    fn since_input(&self) -> Duration {
+        // The type that stands for any input also counts events nobody caused, and the state of the
+        // hardware also what somebody does in another session.
+        let input = [
+            CGEventType::KeyDown,
+            CGEventType::LeftMouseDown,
+            CGEventType::RightMouseDown,
+            CGEventType::OtherMouseDown,
+            CGEventType::MouseMoved,
+            CGEventType::LeftMouseDragged,
+            CGEventType::ScrollWheel,
+        ];
+        let since = |kind| {
+            let seconds =
+                CGEventSource::seconds_since_last_event_type(CGEventSourceStateID::CombinedSessionState, kind);
+            Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX)
+        };
+        input.into_iter().map(since).min().unwrap_or(Duration::MAX)
+    }
+
+    fn pointer(&self) -> (f64, f64) {
+        let place = CGEvent::location(CGEvent::new(None).as_deref());
+        (place.x, place.y)
+    }
+
+    fn open(&self, link: &str) {
+        autoreleasepool(|_| {
+            let workspace = NSWorkspace::sharedWorkspace();
+            let app = workspace.URLForApplicationWithBundleIdentifier(&NSString::from_str(MESSAGES));
+            let (Some(link), Some(app)) = (NSURL::URLWithString(&NSString::from_str(link)), app) else { return };
+            let quietly = NSWorkspaceOpenConfiguration::configuration();
+            quietly.setActivates(false);
+            quietly.setAddsToRecentItems(false);
+            workspace.openURLs_withApplicationAtURL_configuration_completionHandler(
+                &NSArray::from_retained_slice(&[link]),
+                &app,
+                &quietly,
+                None,
+            );
+        });
+    }
+
+    fn press(&self, key: Key) -> bool {
+        // The places on the keyboard, as HIToolbox numbers them.
+        let code = match key {
+            Key::Return => 0x24,
+            Key::Space => 0x31,
+            Key::Delete => 0x33,
+            Key::Escape => 0x35,
+            Key::Down => 0x7d,
+        };
+        let Some(pid) = autoreleasepool(|_| messages_pid()) else { return false };
+        for down in [true, false] {
+            let event = CGEvent::new_keyboard_event(None, code, down);
+            // It would come with the modifiers somebody holds down at this moment.
+            CGEvent::set_flags(event.as_deref(), CGEventFlags::empty());
+            if !self.on_console() {
+                // The first half may have been given already.
+                return !down;
+            }
+            CGEvent::post_to_pid(pid, event.as_deref());
+        }
+        true
+    }
+
+    fn time_of_day(&self, millis: i64) -> String {
+        autoreleasepool(|_| {
+            // The time zone is otherwise the one from when the program started.
+            NSTimeZone::resetSystemTimeZone();
+            let formatter = NSDateFormatter::new();
+            formatter.setDateStyle(NSDateFormatterStyle::NoStyle);
+            formatter.setTimeStyle(NSDateFormatterStyle::ShortStyle);
+            let date = NSDate::dateWithTimeIntervalSince1970(millis as f64 / 1000.0);
+            formatter.stringFromDate(&date).to_string()
+        })
+    }
+
+    fn now(&self) -> Duration {
+        self.clock.start.elapsed()
+    }
+
+    fn sleep(&self, time: Duration) {
+        thread::sleep(time);
+    }
+
+    fn stop_at(&self, time: Duration) {
+        self.clock.stop.set(time);
+    }
+}

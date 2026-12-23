@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use petrel_proto::{ErrorCode, NewMessage};
+use petrel_proto::NewMessage;
 
 use crate::app::{App, Result};
 use crate::config::private_folder;
@@ -67,11 +67,7 @@ impl From<ScriptError> for Handing {
 
 impl From<Refusal> for Handing {
     fn from(refusal: Refusal) -> Self {
-        match refusal.code {
-            // The driver stopped after it had begun.
-            ErrorCode::Failed | ErrorCode::Internal => Self::Unclear(refusal.message),
-            _ => Self::Refused(refusal.message),
-        }
+        if refusal.acted { Self::Unclear(refusal.message) } else { Self::Refused(refusal.message) }
     }
 }
 

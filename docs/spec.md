@@ -150,7 +150,8 @@ using the Mac under their own account.
 ## Features
 
 How each feature works, and its state in this version. "Database", "script" and "driver" are the
-three ways above.
+three ways above. "Only on display" needs the keyboard, so it works while the owner's desktop is the one on
+the display of the Mac.
 
 | Feature | How | State |
 | --- | --- | --- |
@@ -163,16 +164,20 @@ three ways above.
 | Delivery, read and "delivered quietly" receipts | database | done |
 | Contacts with photos | database | done |
 | Search | database | done |
-| Send text and files, to a chat or an address | script | done |
+| Send text and files, to a chat or an address | script | built, not tried live |
 | Send later | journal and script | done |
 | Webhooks | journal | done |
-| Tapbacks and emoji reactions, sent | driver | planned |
-| Replies, sent | driver | planned |
-| Edit and unsend | driver | planned |
-| Mark read and unread | driver | planned |
-| Typing indicator, sent | driver | planned |
-| New group, group name and members, leave | driver | planned |
-| Notify Anyway, hide alerts, delete | driver | planned |
+| Tapbacks and emoji reactions, sent | driver, a new emoji only on display | done |
+| Replies, sent | driver, only on display | built, not tried live |
+| Edit and unsend | driver | built, not tried live |
+| Mark read | driver | done |
+| Mark unread | driver | built, not tried live |
+| Typing indicator, sent | driver | built, not tried live |
+| New group, group name, new members | driver, only on display | built, not tried live |
+| Remove a member, leave a group | driver | built, not tried live |
+| Delete a chat | driver | done |
+| Notify Anyway | driver | built, not tried live |
+| Hide alerts | driver | planned |
 | Message effects, sent | driver | planned |
 | Typing indicator, received | driver, for the open chat only | planned |
 | FaceTime calls | needs code inside Apple's apps | not possible with SIP on |

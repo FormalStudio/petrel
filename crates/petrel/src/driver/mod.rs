@@ -3,6 +3,75 @@
 
 use petrel_proto::{Chat, ErrorCode, Feature, FeatureState, Message, ReactionKind};
 
+#[cfg(test)]
+mod fake;
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg(any(target_os = "macos", test))]
+mod messages;
+#[cfg(any(target_os = "macos", test))]
+mod screen;
+#[cfg(any(target_os = "macos", test))]
+mod system;
+#[cfg(test)]
+mod tests;
+
+/// Everything a driver does, on whatever Mac it is.
+const FEATURES: [Feature; 13] = [
+    Feature::React,
+    Feature::ReactEmoji,
+    Feature::Reply,
+    Feature::Edit,
+    Feature::Unsend,
+    Feature::MarkRead,
+    Feature::MarkUnread,
+    Feature::Typing,
+    Feature::Notify,
+    Feature::GroupName,
+    Feature::GroupMembers,
+    Feature::LeaveGroup,
+    Feature::DeleteChat,
+];
+
+/// The driver of this Mac. It has to be made on the thread it is used on.
+#[cfg(target_os = "macos")]
+pub fn open() -> impl Driver {
+    messages::Messages::new(mac::ThisMac::new())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn open() -> impl Driver {
+    NoMac
+}
+
+#[cfg(not(target_os = "macos"))]
+struct NoMac;
+
+#[cfg(not(target_os = "macos"))]
+impl NoMac {
+    const REASON: &str = "this needs Messages on a Mac";
+}
+
+#[cfg(not(target_os = "macos"))]
+impl Driver for NoMac {
+    fn features(&mut self) -> Vec<FeatureState> {
+        states(|_| Some(Self::REASON.into()))
+    }
+
+    fn perform(&mut self, _: &Action) -> Result<(), Refusal> {
+        Err(Refusal::new(ErrorCode::Unavailable, Self::REASON))
+    }
+}
+
+/// Every feature, with why it does not work now when there is a reason.
+fn states(reason: impl Fn(Feature) -> Option<String>) -> Vec<FeatureState> {
+    let state = |feature| {
+        let reason = reason(feature);
+        FeatureState { feature, available: reason.is_none(), reason }
+    };
+    FEATURES.into_iter().map(state).collect()
+}
+
 /// One thing to do in Messages. The messages and chats are as chat.db had them a moment ago.
 #[derive(Clone, Debug)]
 pub enum Action {
@@ -63,18 +132,20 @@ pub enum Action {
     },
 }
 
-/// Nothing was done, or it is not known that it was.
+/// Nothing was done, unless it says `acted`.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 #[error("{message}")]
 pub struct Refusal {
     pub code: ErrorCode,
     /// For a person. It never contains what is in a message.
     pub message: String,
+    /// The last button was pressed, so it may have been done all the same.
+    pub acted: bool,
 }
 
 impl Refusal {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self { code, message: message.into() }
+        Self { code, message: message.into(), acted: false }
     }
 }
 
@@ -85,40 +156,4 @@ pub trait Driver {
 
     /// Returns when the last button was pressed. The caller then looks for the result in chat.db.
     fn perform(&mut self, action: &Action) -> Result<(), Refusal>;
-}
-
-pub fn new() -> Box<dyn Driver> {
-    Box::new(Nothing)
-}
-
-struct Nothing;
-
-impl Driver for Nothing {
-    fn features(&mut self) -> Vec<FeatureState> {
-        [
-            Feature::React,
-            Feature::ReactEmoji,
-            Feature::Reply,
-            Feature::Edit,
-            Feature::Unsend,
-            Feature::MarkRead,
-            Feature::MarkUnread,
-            Feature::Typing,
-            Feature::Notify,
-            Feature::GroupName,
-            Feature::GroupMembers,
-            Feature::LeaveGroup,
-            Feature::DeleteChat,
-        ]
-        .map(|feature| FeatureState {
-            feature,
-            available: false,
-            reason: Some("this version cannot do that yet".into()),
-        })
-        .into()
-    }
-
-    fn perform(&mut self, _: &Action) -> Result<(), Refusal> {
-        Err(Refusal::new(ErrorCode::Unavailable, "this version cannot do that yet"))
-    }
 }

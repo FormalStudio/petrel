@@ -111,7 +111,7 @@ async fn serve(paths: Paths) -> Result<()> {
         )
     })?;
     let journal = Journal::open(&paths.journal())?;
-    let hands = act::Hands::new(driver::new)?;
+    let hands = act::Hands::new(driver::open)?;
     let macos = std::process::Command::new("/usr/bin/sw_vers").arg("-productVersion").output();
     let macos = macos.map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned()).unwrap_or_default();
     let tls = RustlsConfig::from_config(Arc::new(identity.tls()?));

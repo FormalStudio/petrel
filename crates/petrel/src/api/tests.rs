@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use futures_util::StreamExt;
-use petrel_proto::{Event, EventBody, Failure, Hello, Info, Reached};
+use petrel_proto::{Event, EventBody, Failure, FeatureState, Hello, Info, Reached};
 use serde_json::json;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message as Frame;
@@ -11,8 +11,22 @@ use super::*;
 use crate::act::Hands;
 use crate::chatdb::fixture::{DM, Fixture, Said, now as millis};
 use crate::config::Paths;
+use crate::driver::Driver;
 use crate::journal::Journal;
 use crate::webhooks::Courier;
+
+/// The real driver would work the Messages of whoever runs the tests.
+struct Nothing;
+
+impl Driver for Nothing {
+    fn features(&mut self) -> Vec<FeatureState> {
+        Vec::new()
+    }
+
+    fn perform(&mut self, _: &Action) -> Result<()> {
+        unreachable!("no feature is on")
+    }
+}
 
 /// The whole server without its TLS, on a database of made up messages.
 struct Server {
@@ -41,7 +55,7 @@ impl Server {
         let app = App::new(
             paths,
             journal,
-            Hands::new(crate::driver::new).unwrap(),
+            Hands::new(|| Nothing).unwrap(),
             "secret".into(),
             "27.3".into(),
             Courier::new(named).unwrap(),

@@ -21,14 +21,14 @@ const CHECK: Duration = Duration::from_secs(60);
 
 impl Hands {
     /// `make` runs on the driver's own thread, which the objects of the Mac stay on.
-    pub fn new(make: impl FnOnce() -> Box<dyn Driver> + Send + 'static) -> std::io::Result<Self> {
+    pub fn new<D: Driver>(make: impl FnOnce() -> D + Send + 'static) -> std::io::Result<Self> {
         let (requests, queue) = mpsc::sync_channel::<Request>(8);
         let features = Arc::new(RwLock::new(Vec::new()));
         let known = features.clone();
         let (ready, is_ready) = mpsc::channel();
         std::thread::Builder::new().name("driver".into()).spawn(move || {
             let mut driver = make();
-            let update = |driver: &mut Box<dyn Driver>| {
+            let update = |driver: &mut D| {
                 let now = driver.features();
                 *known.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = now;
             };
@@ -59,6 +59,8 @@ impl Hands {
         self.requests
             .try_send((action, answer))
             .map_err(|_| Refusal::new(ErrorCode::Busy, "the Mac is still busy with other actions"))?;
-        result.await.unwrap_or_else(|_| Err(Refusal::new(ErrorCode::Internal, "the action stopped halfway")))
+        result.await.unwrap_or_else(|_| {
+            Err(Refusal { acted: true, ..Refusal::new(ErrorCode::Internal, "the action stopped halfway") })
+        })
     }
 }

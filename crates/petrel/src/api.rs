@@ -484,10 +484,12 @@ where
     T: std::marker::Send + 'static,
     F: Fn(&ChatDb) -> rusqlite::Result<Option<T>> + Clone + std::marker::Send + 'static,
 {
-    app.hands.perform(action).await?;
-    until(ACT_WAIT, || app.read(done.clone()))
-        .await?
-        .ok_or_else(|| Refusal::new(ErrorCode::Failed, "Messages did not do it"))
+    let trouble = match app.hands.perform(action).await {
+        Ok(()) => Refusal::new(ErrorCode::Failed, "Messages did not do it"),
+        Err(refusal) if refusal.acted => refusal,
+        Err(refusal) => return Err(refusal),
+    };
+    until(ACT_WAIT, || app.read(done.clone())).await?.ok_or(trouble)
 }
 
 async fn react(State(app): Shared, Path(guid): Path<String>, Json(react): Json<React>) -> Result<Json<Message>> {
