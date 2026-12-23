@@ -270,6 +270,8 @@ using Messages there, and `ambiguous` that the target could not be told apart wi
 
 The stream ends when the Messages database was replaced. The next one has another `epoch`.
 
+Events without a number are not repeated: read `/v1/info` after every connect.
+
 `resumed: false` means events were missed that the journal no longer has: call `/v1/sync`. Then come
 events, each `{"seq", "type", …}`:
 

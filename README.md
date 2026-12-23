@@ -38,7 +38,7 @@ sudo /Applications/Petrel.app/Contents/MacOS/petrel link setup
 Then let it start when you log in, and again whenever it stops:
 
 ```sh
-cd ~/Library/LaunchAgents
+mkdir -p ~/Library/LaunchAgents && cd ~/Library/LaunchAgents
 curl -fLO https://raw.githubusercontent.com/FormalStudio/petrel/main/packaging/studio.formal.petrel.plist
 launchctl bootstrap gui/$(id -u) studio.formal.petrel.plist
 ```
