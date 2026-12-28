@@ -57,6 +57,27 @@ Now connect a client:
 It prints a link that holds the address, the certificate's fingerprint and the token. Treat it like a
 password.
 
+## Share a Mac
+
+Install the app once. Each person signs in to Messages in their own macOS account, loads the
+LaunchAgent there and grants permissions with their desktop on screen. Run `link setup` only
+once per Mac. Use Fast User Switching to keep both sessions logged in.
+
+Start the existing user’s server first. Petrel tries port 7337, then 7338 and so on through 7368.
+Each account remembers its port and tries it first next time. Run `/Applications/Petrel.app/Contents/MacOS/petrel pair` in each account
+after starting the server. If another program takes a saved port, Petrel chooses a new one and
+you’ll need a fresh pairing link for that account.
+
+To keep a fixed port, put this line in that user’s `~/Library/Application Support/Petrel/config.toml`
+and restart Petrel. With an explicit address, Petrel reports a conflict instead of switching ports.
+
+```toml
+listen = "[::]:7338"
+```
+
+On Linux, [Messages](https://github.com/FormalStudio/messages) accepts the pairing link as its
+server address. See the [Omarchy setup](https://github.com/FormalStudio/omarchy-packages#messages-and-petrel).
+
 ## Licence
 
 [MIT](LICENSE)

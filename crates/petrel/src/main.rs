@@ -9,6 +9,7 @@ mod doors;
 mod driver;
 mod journal;
 mod link;
+mod listener;
 mod media;
 mod outbox;
 mod runner;
@@ -17,7 +18,7 @@ mod stream;
 mod watch;
 mod webhooks;
 
-use std::net::{Ipv6Addr, SocketAddr};
+use std::net::Ipv6Addr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,7 +28,7 @@ use clap::{Parser, Subcommand};
 
 use crate::app::App;
 use crate::chatdb::ChatDb;
-use crate::config::{Identity, Paths, port};
+use crate::config::{Identity, Paths};
 use crate::journal::Journal;
 
 /// An iMessage server for the Mac, with System Integrity Protection on.
@@ -84,7 +85,8 @@ fn main() -> Result<()> {
             let config = paths.config()?;
             let host = host.or_else(|| config.host.clone()).or_else(host_name).context("which --host?")?;
             let host = if host.parse::<Ipv6Addr>().is_ok() { format!("[{host}]") } else { host };
-            println!("{}", Identity::load(&paths, &config)?.pairing(format!("{host}:{}", port(&config))));
+            let port = listener::pairing_port(&paths, &config)?;
+            println!("{}", Identity::load(&paths, &config)?.pairing(format!("{host}:{port}")));
             Ok(())
         }
         Command::Bench => bench::run(&paths),
@@ -109,6 +111,7 @@ const IDLE: Duration = Duration::from_secs(90);
 async fn serve(paths: Paths) -> Result<()> {
     doors::allow_files();
     let config = paths.config()?;
+    let _instance = listener::lock(&paths)?;
     let identity = Identity::load(&paths, &config)?;
     // Before anything else, so that a missing permission is the one thing that is said.
     ChatDb::open(&paths.messages(), &paths.home).with_context(|| {
@@ -117,6 +120,8 @@ async fn serve(paths: Paths) -> Result<()> {
             paths.messages().display()
         )
     })?;
+    let listener = listener::bind(&paths, &config)?;
+    let address = listener.local_addr()?;
     let journal = Journal::open(&paths.journal())?;
     let near = chatdb::near(paths.messages(), paths.home.clone());
     let hands = act::Hands::new(move || driver::open(Box::new(near.clone())))?;
@@ -162,9 +167,9 @@ async fn serve(paths: Paths) -> Result<()> {
         _ = tokio::time::timeout(PATIENCE, app.ready.notified()) => {}
         result = &mut has_stopped => return result.context("the watcher stopped")?.context("the watcher stopped"),
     }
-    let address = config.listen.unwrap_or(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port(&config))));
     tracing::info!(%address, version = env!("CARGO_PKG_VERSION"), "listening");
-    let mut server = axum_server::bind_rustls(address, tls).first_request_timeout(PATIENCE).map(doors::Doors::new);
+    let mut server =
+        axum_server::from_tcp_rustls(listener, tls)?.first_request_timeout(PATIENCE).map(doors::Doors::new);
     let http = server.http_builder();
     http.http1().header_read_timeout(IDLE);
     // Finds out when the other end is gone without a word.

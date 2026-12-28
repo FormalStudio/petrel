@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use base64::Engine;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
-use petrel_proto::{DEFAULT_PORT, Pairing};
+use petrel_proto::Pairing;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::Deserialize;
@@ -155,10 +155,6 @@ fn make_certificate() -> Result<String> {
     params.not_after = rcgen::date_time_ymd(4096, 1, 1);
     let key = rcgen::KeyPair::generate()?;
     Ok(params.self_signed(&key)?.pem() + &key.serialize_pem())
-}
-
-pub fn port(config: &Config) -> u16 {
-    config.listen.map_or(DEFAULT_PORT, |listen| listen.port())
 }
 
 #[cfg(test)]
