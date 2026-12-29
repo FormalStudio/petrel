@@ -52,7 +52,10 @@ fn a_message_with_formatting_files_and_an_unsent_part() {
 fn a_line_break_before_a_file_that_came_alone_is_no_part() {
     let fixture = Fixture::new();
     let row = fixture.say(said("M", "\n\u{FFFC}", Some(1), T));
-    fixture.db.execute("UPDATE message SET attributedBody = ?1 WHERE ROWID = ?2", rusqlite::params![blob("alone"), row]).unwrap();
+    fixture
+        .db
+        .execute("UPDATE message SET attributedBody = ?1 WHERE ROWID = ?2", rusqlite::params![blob("alone"), row])
+        .unwrap();
     fixture.attach(row, "at_1_00000000-0000-0000-0000-00000000000A", "a.mov", "video/quicktime", None);
     let message = fixture.open().message("M").unwrap().unwrap();
     assert!(matches!(message.parts.as_slice(), [Part::Attachment { index: 1, .. }]));

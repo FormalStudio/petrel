@@ -242,7 +242,8 @@ impl<E: Element> Transcript<E> {
             if text.as_ref().is_some_and(String::is_empty) {
                 continue;
             }
-            let bubble = Bubble { element: node.element, text, is_link: node.role == "AXLink", label, from_me: before > after };
+            let bubble =
+                Bubble { element: node.element, text, is_link: node.role == "AXLink", label, from_me: before > after };
             bubbles.push((frame.y, bubble));
         }
         // Messages does not always list them as they stand: a video can come after the text below it.
