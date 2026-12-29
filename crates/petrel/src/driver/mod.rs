@@ -8,13 +8,13 @@ use petrel_proto::{Chat, ErrorCode, Feature, FeatureState, Message, ReactionKind
 #[cfg(test)]
 mod fake;
 #[cfg(target_os = "macos")]
-mod mac;
+pub mod mac;
 #[cfg(any(target_os = "macos", test))]
 mod messages;
 #[cfg(any(target_os = "macos", test))]
 mod screen;
 #[cfg(any(target_os = "macos", test))]
-mod system;
+pub mod system;
 #[cfg(test)]
 mod tests;
 

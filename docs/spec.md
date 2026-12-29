@@ -77,6 +77,9 @@ connection to Apple is up, since when, and to which address. Changes are pushed 
       ├── Apple events ◄── send queue ◄── HTTP API ◄───────────────┘
       └── Accessibility ◄── driver ◄───────┘
 
+ Find My.app ── Accessibility ──► findmy ──► clients
+ Apple Maps ◄───────────────────► maps ◄───── findmy, HTTP API
+
  apsd ──► link health ──► clients
 ```
 
@@ -87,6 +90,8 @@ connection to Apple is up, since when, and to which address. Changes are pushed 
 | `journal` | Petrel's own SQLite file: every event with a sequence number, sends, scheduled messages |
 | `send` | Sends text and files through Apple events, the interface Messages publishes for scripts |
 | `driver` | Works the Messages window through the Accessibility API, for what scripts cannot do |
+| `findmy` | Reads the people in the window of Find My, for as long as a client asks |
+| `maps` | Asks Apple Maps where an address is, and for pictures of maps, in a process of its own |
 | `api` | HTTP and WebSocket over TLS |
 | `link` | Sets up the ping, and watches the connection to Apple |
 
@@ -159,6 +164,36 @@ System Settings. Its rules, in order of importance:
 One action runs at a time. The Mac's session need not be the one on the display: somebody else can be
 using the Mac under their own account.
 
+### Find My
+
+Petrel serves the people whose location the owner sees in Find My. With SIP on Apple closes every direct
+way to them: the caches of Find My are encrypted with keys only Apple's programs get, its framework and its
+shortcuts refuse a program without Apple's entitlements, and nothing else on the disk has the locations.
+What is left is the window of Find My, which has every person's address as text.
+
+1. Petrel starts Find My in the background when a client asks, and moves its window to the edge of the
+   displays, where a strip of eight points of it stays in view. A hidden window has nothing in it.
+2. It reads the list of people every 5 s. That gives a name, a town and an age.
+3. When somebody's location is a new one, it opens that person's page for the whole address, checks that the
+   page has the right name, and goes back. It presses nothing else there: the buttons beside it stop sharing.
+4. Apple Maps finds the coordinates of the address, once per address. Petrel only takes them when the
+   postcode of the answer is in the address, or its street and town are, or its town when it has no postcode.
+   Otherwise there is a place without a point.
+5. After some minutes in the background Find My stops following people and says "Paused". Petrel then ends it
+   and starts it again, in the background too.
+6. 150 s after the last request Petrel ends the Find My it started.
+
+Petrel presses nothing while Find My is in front or was in the last 15 s. Somebody who turns to the window
+gets it back at its place, and a Find My that was open already stays open.
+
+A location is as exact as its address: about 100 m with a house number and 500 m without. `accuracy` says
+which. Find My rounds times down to the minute, and later to the hour and the day.
+
+Find My shows names. A person gets the addresses of the contact with exactly that name. Two contacts with one
+name count as one when they share an address, and otherwise neither is taken.
+
+Devices and items are not served: their addresses are on other pages, and no client shows them.
+
 ## Features
 
 How each feature works, and its state in this version. "Database", "script" and "driver" are the
@@ -189,6 +224,8 @@ three ways above. "With keys" is what refuses while somebody uses the Mac.
 | Remove a member, leave a group | driver | built, not tried live |
 | Delete a chat | driver | done |
 | Notify Anyway | driver | built, not tried live |
+| Find My locations of people, live | the window of Find My | done |
+| Maps | Apple Maps | done |
 | Hide alerts | driver | planned |
 | Message effects, sent | driver | planned |
 | Typing indicator, received | driver, for the open chat only | planned |
@@ -232,6 +269,19 @@ constant time.
 | `GET /v1/attachments/{attachment}?as=original\|web&size=` | The file, with ranges. `web` turns HEIC into JPEG and CAF into M4A; `size` is the longest side in pixels |
 | `GET /v1/contacts` | Names and addresses, with an `ETag` |
 | `GET /v1/contacts/{contact}/photo` | |
+| `GET /v1/locations` | `{people, read_at}`: what is known at this moment. `read_at` is absent before Find My was read. Petrel follows Find My for 150 s after each request, so a client that shows locations asks every minute |
+| `GET /v1/map?latitude=&longitude=&width=&height=&scale=&dark=&span=` | A PNG of Apple Maps with that place in the middle. `width` and `height` are in points, `scale` is 1 to 3 pixels for each, and `span` the metres along the longest side |
+
+A person in `people`:
+
+```json
+{"id": "5f0c…", "name": "Ana Díaz", "addresses": ["+34612345678"], "at": 1800000000000,
+ "place": "Calle Inventada, 12, 35001 Las Palmas, Canary Islands",
+ "point": {"latitude": 28.1, "longitude": -15.4, "accuracy": 100}}
+```
+
+`place` and `at` are absent for who has no location, and `point` when Apple Maps does not know the place for
+certain.
 
 A position is `<date>.<row>`. Many messages can share a date and a date alone would skip or repeat
 them. It is opaque to clients.
@@ -295,6 +345,7 @@ events, each `{"seq", "type", …}`:
 | `send` | A send changed state |
 | `link` | The connection to Apple went down or came back. Not numbered |
 | `features` | A permission was given or taken away. The whole list, as in `/v1/info`. Not numbered |
+| `locations` | Somebody in Find My moved, came or went, while a client asks for them. The whole list, as in `/v1/locations`. Not numbered |
 | `typing` | Not numbered: it means nothing later |
 
 A reaction is no message of its own. It arrives as `message_changed` on the message it is on, with
@@ -334,6 +385,7 @@ another one comes, one of the address with the most is ended for it.
 | Full Disk Access | chat.db, attachments, contacts | Petrel does not start, and says why |
 | Automation of Messages | sending | Read-only |
 | System & App Protection Override for Messages (Accessibility before macOS 27.3) | the driver | Everything marked "driver" is off |
+| System & App Protection Override for Find My (Accessibility before macOS 27.3) | locations | `find_my` is off |
 | root, once, for `petrel link setup` | the ping | Messages can be late behind a router like the one above |
 
 macOS ties a permission to the program's signature, so releases are signed with one certificate.
@@ -343,7 +395,8 @@ desktop of the owner is not on the display, and what it writes down then makes t
 Settings do nothing. So Petrel waits until that desktop is on the display and Messages is open.
 `tccutil reset AppleEvents studio.formal.petrel` removes such a leftover.
 
-Messages' text, names and addresses are never logged.
+Messages' text, names, addresses and places are never logged. Apple Maps gets the addresses of people from Find
+My and the places of the maps clients ask for, and no names.
 
 ## Performance budget
 

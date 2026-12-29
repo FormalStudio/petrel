@@ -7,9 +7,11 @@ mod config;
 mod contacts;
 mod doors;
 mod driver;
+mod findmy;
 mod journal;
 mod link;
 mod listener;
+mod maps;
 mod media;
 mod outbox;
 mod runner;
@@ -56,6 +58,9 @@ enum Command {
     },
     /// Measure the performance budget on a copy of this Mac's messages.
     Bench,
+    /// Ask Apple Maps something. The server does this in a process of its own.
+    #[command(hide = true)]
+    Maps,
 }
 
 #[derive(Subcommand)]
@@ -74,6 +79,7 @@ fn main() -> Result<()> {
         Command::Link { command: LinkCommand::Status } => return link::print_status(),
         Command::Link { command: LinkCommand::Setup } => return link::set_up(),
         Command::Link { command: LinkCommand::Undo } => return link::undo(),
+        Command::Maps => return maps::answer(),
         _ => {}
     }
     // SQLite makes files beside its database, and everything here is private.
@@ -161,6 +167,8 @@ async fn serve(paths: Paths) -> Result<()> {
     });
     let sending = tokio::spawn(outbox::run(app.clone()));
     tokio::spawn(webhooks::run(app.clone()));
+    let (finding, runtime) = (app.clone(), tokio::runtime::Handle::current());
+    std::thread::Builder::new().name("find my".into()).spawn(move || findmy::run(&finding, &runtime))?;
 
     // Whoever came before that would find nobody's name.
     tokio::select! {

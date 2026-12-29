@@ -19,6 +19,7 @@ lost its connection picks up at the event it had last.
 - Chats, replies, edits, tapbacks, stickers, polls, link previews, receipts and contacts with photos
 - Sending text and files, now or later, and never twice
 - Search through everything
+- Where your people in Find My are, live, with Apple Maps
 - Pictures and voice messages in a format any browser plays
 - One WebSocket for everything that happens, and signed webhooks
 
@@ -46,7 +47,8 @@ launchctl bootstrap gui/$(id -u) studio.formal.petrel.plist
 In System Settings, Privacy & Security, give Petrel Full Disk Access, to read your messages. Then open Messages:
 macOS asks whether Petrel may control it, to send them. Petrel waits with that question until your desktop is
 the one on the display. To react and edit too, add Petrel under System & App Protection Override and choose
-Messages (before macOS 27.3 that list is called Accessibility).
+Messages (before macOS 27.3 that list is called Accessibility). For locations, choose Find My there as well, and
+open Find My once to go through its first questions.
 
 Now connect a client:
 

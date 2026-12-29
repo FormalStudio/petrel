@@ -20,7 +20,7 @@ use objc2_application_services::{
 };
 use objc2_core_foundation::{
     CFArray, CFBoolean, CFDictionary, CFNumber, CFPreferencesAppSynchronize, CFPreferencesCopyAppValue, CFRetained,
-    CFString, CFType, CGRect, ConcreteType,
+    CFString, CFType, CGPoint, CGRect, ConcreteType,
 };
 use objc2_core_graphics::{
     CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventType, CGSessionCopyCurrentDictionary,
@@ -36,14 +36,28 @@ const ANSWER: f32 = 1.0;
 const MOMENT: Duration = Duration::from_millis(20);
 
 #[derive(Clone)]
-struct Clock {
+pub struct Clock {
     start: Instant,
     stop: Rc<Cell<Duration>>,
 }
 
 impl Clock {
+    pub fn new() -> Self {
+        // SAFETY: no pointers are passed. On this element the time counts for all of them.
+        unsafe { AXUIElement::new_system_wide().set_messaging_timeout(ANSWER) };
+        Self { start: Instant::now(), stop: Rc::new(Cell::new(Duration::MAX)) }
+    }
+
+    pub fn now(&self) -> Duration {
+        self.start.elapsed()
+    }
+
+    pub fn stop_at(&self, time: Duration) {
+        self.stop.set(time);
+    }
+
     fn is_over(&self) -> bool {
-        self.start.elapsed() >= self.stop.get()
+        self.now() >= self.stop.get()
     }
 }
 
@@ -70,6 +84,22 @@ impl PartialEq for AccessibilityElement {
 }
 
 impl AccessibilityElement {
+    pub fn app(pid: libc::pid_t, clock: Clock) -> Self {
+        // SAFETY: no pointers are passed.
+        Self { element: unsafe { AXUIElement::new_application(pid) }, clock, is_app: true }
+    }
+
+    pub fn move_to(&self, x: f64, y: f64) -> bool {
+        let mut place = CGPoint { x, y };
+        // SAFETY: the pointer is to the type that is named, and a point is what a position is.
+        !self.clock.is_over()
+            && unsafe {
+                AXValue::new(AXValueType::CGPoint, NonNull::from(&mut place).cast::<c_void>()).is_some_and(|place| {
+                    self.element.set_attribute_value(&CFString::from_str("AXPosition"), &place) == AXError::Success
+                })
+            }
+    }
+
     fn read(&self, attribute: &str) -> Read<Option<CFRetained<CFType>>> {
         if self.clock.is_over() {
             return Err(Unreadable);
@@ -177,8 +207,6 @@ pub struct ThisMac {
 
 impl ThisMac {
     pub fn new() -> Self {
-        // SAFETY: no pointers are passed. On this element the time counts for all of them.
-        unsafe { AXUIElement::new_system_wide().set_messaging_timeout(ANSWER) };
         let in_front: Arc<Mutex<Option<Instant>>> = Arc::default();
         let seen = Arc::downgrade(&in_front);
         let is_ours = Arc::new(AtomicBool::new(false));
@@ -192,24 +220,22 @@ impl ThisMac {
                 thread::sleep(Duration::from_secs(1));
             }
         });
-        Self {
-            clock: Clock { start: Instant::now(), stop: Rc::new(Cell::new(Duration::MAX)) },
-            in_front,
-            is_ours,
-            behind: Cell::default(),
-            came: Cell::default(),
-        }
+        Self { clock: Clock::new(), in_front, is_ours, behind: Cell::default(), came: Cell::default() }
     }
 }
 
 fn messages_pid() -> Option<libc::pid_t> {
-    let running = NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(MESSAGES));
+    pid(MESSAGES)
+}
+
+pub fn pid(bundle: &str) -> Option<libc::pid_t> {
+    let running = NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(bundle));
     running.firstObject().map(|app| app.processIdentifier()).filter(|pid| *pid > 0)
 }
 
 /// What NSWorkspace says is in front does not change in a program without a main run loop.
 #[allow(deprecated)]
-fn front_pid() -> Option<libc::pid_t> {
+pub fn front_pid() -> Option<libc::pid_t> {
     let mut process = MaybeUninit::zeroed();
     let mut pid = 0;
     // SAFETY: both pointers are valid, and zeroes are a serial number.
@@ -236,29 +262,43 @@ fn activate(pid: libc::pid_t) -> bool {
         .is_some_and(|app| app.activateWithOptions(NSApplicationActivationOptions::empty()))
 }
 
-fn preference(key: &str) -> Option<CFRetained<CFType>> {
-    let app = CFString::from_str(MESSAGES);
+fn preference(bundle: &str, key: &str) -> Option<CFRetained<CFType>> {
+    let app = CFString::from_str(bundle);
     CFPreferencesAppSynchronize(&app);
     CFPreferencesCopyAppValue(&CFString::from_str(key), &app)
+}
+
+/// Whether macOS lets this program control that app.
+pub fn allowed(bundle: &str) -> bool {
+    // Since macOS 27.3 access can be to one app instead of all of them.
+    // SAFETY: the symbol is a constant CFString where there is one.
+    let target = unsafe {
+        let target = libc::dlsym(libc::RTLD_DEFAULT, c"kAXTrustedCheckOptionTargetBundleIdentifier".as_ptr());
+        target.cast::<&CFString>().as_ref()
+    };
+    let options = target.map(|key| CFDictionary::from_slices(&[*key], &[&*CFString::from_str(bundle)]));
+    // SAFETY: the option is a text, as it has to be.
+    unsafe { AXIsProcessTrustedWithOptions(options.as_ref().map(|options| options.as_opaque())) }
+}
+
+pub fn permission_list() -> &'static str {
+    if objc2::available!(macos = 27.3) { "System & App Protection Override" } else { "Accessibility" }
+}
+
+pub fn in_english(bundle: &str) -> bool {
+    let languages = preference(bundle, "AppleLanguages").map(|value| list::<CFString>(&value)).unwrap_or_default();
+    languages.first().is_some_and(|language| language.to_string().starts_with("en"))
 }
 
 impl System for ThisMac {
     type Element = AccessibilityElement;
 
     fn allowed(&self) -> bool {
-        // Since macOS 27.3 access can be to one app instead of all of them.
-        // SAFETY: the symbol is a constant CFString where there is one.
-        let target = unsafe {
-            let target = libc::dlsym(libc::RTLD_DEFAULT, c"kAXTrustedCheckOptionTargetBundleIdentifier".as_ptr());
-            target.cast::<&CFString>().as_ref()
-        };
-        let options = target.map(|key| CFDictionary::from_slices(&[*key], &[&*CFString::from_str(MESSAGES)]));
-        // SAFETY: the option is a text, as it has to be.
-        unsafe { AXIsProcessTrustedWithOptions(options.as_ref().map(|options| options.as_opaque())) }
+        allowed(MESSAGES)
     }
 
     fn permission_list(&self) -> &'static str {
-        if objc2::available!(macos = 27.3) { "System & App Protection Override" } else { "Accessibility" }
+        permission_list()
     }
 
     fn is_running(&self) -> bool {
@@ -266,19 +306,16 @@ impl System for ThisMac {
     }
 
     fn in_english(&self) -> bool {
-        let languages = preference("AppleLanguages").map(|value| list::<CFString>(&value)).unwrap_or_default();
-        languages.first().is_some_and(|language| language.to_string().starts_with("en"))
+        in_english(MESSAGES)
     }
 
     fn messages(&self) -> Option<AccessibilityElement> {
         let pid = autoreleasepool(|_| messages_pid())?;
-        // SAFETY: no pointers are passed.
-        let element = unsafe { AXUIElement::new_application(pid) };
-        Some(AccessibilityElement { element, clock: self.clock.clone(), is_app: true })
+        Some(AccessibilityElement::app(pid, self.clock.clone()))
     }
 
     fn preference(&self, key: &str) -> Result<Option<String>, NoDiskAccess> {
-        if let Some(value) = preference(key) {
+        if let Some(value) = preference(MESSAGES, key) {
             return Ok(value.downcast_ref::<CFString>().map(|text| text.to_string()));
         }
         // Trying to open it is also what puts Petrel in the list in System Settings.
@@ -417,7 +454,7 @@ impl System for ThisMac {
     }
 
     fn now(&self) -> Duration {
-        self.clock.start.elapsed()
+        self.clock.now()
     }
 
     fn sleep(&self, time: Duration) {
@@ -425,6 +462,6 @@ impl System for ThisMac {
     }
 
     fn stop_at(&self, time: Duration) {
-        self.clock.stop.set(time);
+        self.clock.stop_at(time);
     }
 }

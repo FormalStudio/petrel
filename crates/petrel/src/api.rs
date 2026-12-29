@@ -13,9 +13,9 @@ use axum::routing::{delete, get, post, put};
 use axum::{Router, http::HeaderValue};
 use futures_util::StreamExt;
 use petrel_proto::{
-    Chat, Contact, Edit, ErrorCode, ErrorInfo, Failure, Feature, Info, MarkRead, Member, Message, NewChat, NewMessage,
-    NewWebhook, Page, Position, React, ReactionKind, Rename, Scheduled, Send, SendState, Sync, Typing, Unsend, Webhook,
-    WebhookCreated,
+    Chat, Contact, Edit, ErrorCode, ErrorInfo, Failure, Feature, Info, Locations, MarkRead, Member, Message, NewChat,
+    NewMessage, NewWebhook, Page, Position, React, ReactionKind, Rename, Scheduled, Send, SendState, Sync, Typing,
+    Unsend, Webhook, WebhookCreated,
 };
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
@@ -28,6 +28,7 @@ use crate::chatdb::{ChatDb, PAGE, Search};
 use crate::doors::Visitor;
 use crate::driver::{Action, Refusal};
 use crate::journal::{Accepted, Order, now};
+use crate::maps;
 use crate::media::{self, Form};
 use crate::outbox::{is_file_name, is_id};
 use crate::stream;
@@ -115,6 +116,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/search", get(search))
         .route("/contacts", get(contacts))
         .route("/contacts/{contact}/photo", get(photo))
+        .route("/locations", get(locations))
         .route("/sends/{id}", get(sent).delete(give_up))
         .route("/scheduled", get(scheduled).post(schedule))
         .route("/scheduled/{id}", delete(unschedule))
@@ -123,6 +125,7 @@ pub fn router(app: Arc<App>) -> Router {
         .layer(CompressionLayer::new())
         // These are files or a stream, and are not compressed.
         .route("/attachments/{attachment}", get(attachment))
+        .route("/map", get(map))
         .route("/uploads/{id}", put(upload).layer(DefaultBodyLimit::disable()))
         .route("/stream", get(stream::open));
     Router::new()
@@ -330,6 +333,22 @@ async fn photo(State(app): Shared, Path(id): Path<String>) -> Result<Response> {
         _ => "application/octet-stream",
     };
     Ok(([(header::CONTENT_TYPE, mime)], photo).into_response())
+}
+
+async fn locations(State(app): Shared) -> Result<Json<Locations>> {
+    // First, so that what stopped it before is tried again.
+    app.find_my.ask();
+    app.need(Feature::FindMy)?;
+    Ok(Json(app.locations()))
+}
+
+async fn map(Query(view): Query<maps::View>) -> Result<Response> {
+    if !view.is_possible() {
+        return Err(invalid("there is no map of that place and size"));
+    }
+    let picture = maps::draw(view).await?;
+    let headers = [(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "private, max-age=86400")];
+    Ok((headers, picture).into_response())
 }
 
 // Sending

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use petrel_proto::{Contact, ErrorCode, EventBody, Feature, FeatureState, Info, Link};
+use petrel_proto::{Contact, ErrorCode, EventBody, Feature, FeatureState, Info, Link, Locations};
 use tokio::sync::Notify;
 
 use crate::act::Hands;
@@ -13,6 +13,7 @@ use crate::chatdb::ChatDb;
 use crate::config::Paths;
 use crate::contacts::{AddressBook, Book};
 use crate::driver::Refusal;
+use crate::findmy::FindMy;
 use crate::journal::Journal;
 use crate::webhooks::Courier;
 
@@ -24,6 +25,7 @@ pub struct App {
     pub macos: String,
     pub token: String,
     pub courier: Courier,
+    pub find_my: FindMy,
     /// Something was queued.
     pub outbox: Notify,
     messages: PathBuf,
@@ -73,6 +75,7 @@ impl App {
             macos,
             token,
             courier,
+            find_my: FindMy::default(),
             outbox: Notify::new(),
             readers: Mutex::default(),
             link: RwLock::default(),
@@ -153,6 +156,17 @@ impl App {
         Ok(())
     }
 
+    pub fn locations(&self) -> Locations {
+        self.find_my.locations(&self.book().contacts)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub fn set_people(&self, people: Vec<crate::findmy::Person>) {
+        if let Some(locations) = self.find_my.set_people(people, crate::journal::now(), &self.book().contacts) {
+            self.journal.announce(EventBody::Locations { locations });
+        }
+    }
+
     pub fn photo(&self, contact: &Contact) -> rusqlite::Result<Option<Vec<u8>>> {
         self.address_book.photo(&contact.id)
     }
@@ -177,7 +191,7 @@ impl App {
         let mute = get!(self.mute.read()).clone();
         let on = |feature| FeatureState { feature, available: mute.is_none(), reason: mute.clone() };
         let script = [Feature::SendText, Feature::SendFile, Feature::NewChat, Feature::Schedule].map(on);
-        script.into_iter().chain(self.hands.features()).collect()
+        script.into_iter().chain(self.hands.features()).chain(self.find_my.feature()).collect()
     }
 
     pub fn tell_features(&self) {

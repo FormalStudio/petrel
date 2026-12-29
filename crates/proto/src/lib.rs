@@ -75,6 +75,7 @@ pub enum Feature {
     GroupMembers,
     LeaveGroup,
     DeleteChat,
+    FindMy,
     /// One this version does not know.
     #[serde(other)]
     Unknown,
@@ -376,6 +377,43 @@ pub struct Contact {
     pub photo: Option<String>,
 }
 
+/// The people whose location the owner of the Mac sees in Find My.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Locations {
+    pub people: Vec<Located>,
+    /// When Find My was last read. Absent before the first time: the people then come as an event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_at: Option<Millis>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Located {
+    /// The same for as long as the name in Find My is.
+    pub id: String,
+    pub name: String,
+    /// From the contact with that name. Empty when there is none, or when it could be one of several.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addresses: Vec<String>,
+    /// The address as Find My writes it. Absent when it has no location.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
+    /// When the person was there. Find My rounds it, to an hour or a day when it is long ago.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<Millis>,
+    /// Absent when Apple Maps does not know the place for certain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point: Option<Point>,
+}
+
+/// Where Apple Maps has an address.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Point {
+    pub latitude: f64,
+    pub longitude: f64,
+    /// In metres.
+    pub accuracy: f64,
+}
+
 /// Everything a client needs to start, true as of `seq`: open the stream after it and nothing is missed.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Sync {
@@ -405,7 +443,7 @@ pub struct Hello {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Event {
-    /// Absent for what means nothing later: `typing`, `link` and `features`.
+    /// Absent for what means nothing later: `typing`, `link`, `features` and `locations`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<Seq>,
     #[serde(flatten)]
@@ -455,6 +493,10 @@ pub enum EventBody {
         chat: String,
         typing: bool,
     },
+    /// Somebody in Find My moved, came or went. All of them, as in `/v1/locations`.
+    Locations {
+        locations: Locations,
+    },
     /// One this version does not know.
     #[serde(other)]
     Unknown,
@@ -474,6 +516,7 @@ impl EventBody {
             Self::Link { .. } => "link",
             Self::Features { .. } => "features",
             Self::Typing { .. } => "typing",
+            Self::Locations { .. } => "locations",
             Self::Unknown => "unknown",
         }
     }

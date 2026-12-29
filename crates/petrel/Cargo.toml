@@ -44,9 +44,12 @@ tokio = { version = "1.55.0", features = ["test-util"] }
 tokio-tungstenite = "0.30.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
 objc2 = "0.6.5"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "libc", "NSRunningApplication", "NSWorkspace"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "libc", "NSAppearance", "NSBitmapImageRep", "NSGraphics", "NSGraphicsContext", "NSImage", "NSImageRep", "NSRunningApplication", "NSWorkspace", "objc2-core-foundation"] }
 objc2-application-services = { version = "0.3.2", default-features = false, features = ["std", "libc", "HIServices", "AXError", "AXUIElement", "AXValue", "Processes"] }
 objc2-core-foundation = "0.3.2"
-objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "libc", "CGEvent", "CGEventSource", "CGEventTypes", "CGRemoteOperation", "CGSession"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "libc", "CGDirectDisplay", "CGError", "CGEvent", "CGEventSource", "CGEventTypes", "CGRemoteOperation", "CGSession"] }
+objc2-core-location = { version = "0.3.2", default-features = false, features = ["std", "block2", "CLCircularRegion", "CLGeocoder", "CLLocation", "CLPlacemark", "CLRegion"] }
 objc2-foundation = "0.3.2"
+objc2-map-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "MKGeometry", "MKMapConfiguration", "MKMapSnapshot", "MKMapSnapshotOptions", "MKMapSnapshotter", "MKPointOfInterestFilter", "MKStandardMapConfiguration", "objc2-app-kit", "objc2-core-location"] }

@@ -326,3 +326,39 @@ async fn a_repeated_send_gets_its_answer_also_when_sending_is_off_by_now() {
     let answer = server.request("POST", &format!("/chats/{DM}/messages")).json(&other).send().await.unwrap();
     assert_eq!(answer.status(), StatusCode::NOT_IMPLEMENTED);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn locations_are_served_and_told() {
+    let server = Server::new().await;
+    // Nothing is known of Find My yet.
+    assert_eq!(server.refused("GET", "/locations", json!(null)).await, ErrorCode::Unavailable);
+    server.app.find_my.set_reason(Some("allow it".into()));
+    assert_eq!(server.refused("GET", "/locations", json!(null)).await, ErrorCode::Unavailable);
+    server.app.find_my.set_reason(None);
+    assert!(server.get::<Info>("/info").await.can(Feature::FindMy));
+    assert_eq!(server.get::<Locations>("/locations").await, Locations::default());
+
+    let (_, mut events) = server.stream("").await;
+    let point = petrel_proto::Point { latitude: 28.1, longitude: -15.4, accuracy: 100.0 };
+    let ana = crate::findmy::Person {
+        name: "Ana".into(),
+        place: Some("Calle Inventada, 12".into()),
+        at: Some(1),
+        point: Some(point),
+    };
+    server.app.set_people(vec![ana]);
+    let told = async {
+        while let Some(event) = events.next().await {
+            if let EventBody::Locations { locations } = event.body {
+                assert_eq!(event.seq, None);
+                return locations;
+            }
+        }
+        panic!("the stream ended");
+    };
+    let told = tokio::time::timeout(Duration::from_secs(10), told).await.unwrap();
+    assert_eq!((told.people.len(), told.people[0].point), (1, Some(point)));
+    assert_eq!(server.get::<Locations>("/locations").await, told);
+    let map = "/map?latitude=99&longitude=0&width=300&height=160&span=800";
+    assert_eq!(server.refused("GET", map, json!(null)).await, ErrorCode::Invalid);
+}
