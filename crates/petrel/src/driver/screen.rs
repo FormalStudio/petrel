@@ -238,15 +238,12 @@ impl<E: Element> Transcript<E> {
             if label.contains(", Reply Preview, ") {
                 continue;
             }
-            bubbles.push(Bubble {
-                element: node.element,
-                text,
-                is_link: node.role == "AXLink",
-                label,
-                from_me: before > after,
-            });
+            let bubble = Bubble { element: node.element, text, is_link: node.role == "AXLink", label, from_me: before > after };
+            bubbles.push((frame.y, bubble));
         }
-        Ok(bubbles)
+        // Messages does not always list them as they stand: a video can come after the text below it.
+        bubbles.sort_by(|(one, _), (other, _)| one.total_cmp(other));
+        Ok(bubbles.into_iter().map(|(_, bubble)| bubble).collect())
     }
 
     /// The button that leaves the view of one thread, which is there only in that view.
