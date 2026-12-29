@@ -6,7 +6,7 @@ use petrel_proto::{Chat, ErrorCode, Message, Part, ReactionKind, Run};
 
 use super::fake::{Conversation, FakeMac, Id, Line, MenuOf, Picker, Sheet, State, line};
 use super::messages::Messages;
-use super::screen::{Sought, Strip, Transcript};
+use super::screen::{Screen, Sought, Strip};
 use super::system::{Key, System};
 use super::{Action, Driver, FEATURES, Refusal};
 
@@ -373,6 +373,13 @@ fn does_not_count_from_a_new_text_like_the_one_it_went_to() {
 }
 
 #[test]
+fn replies_to_a_wide_incoming_bubble_even_when_the_same_text_was_sent_back() {
+    let mut desk = desk();
+    desk.state().chats[1].lines.push(line("A3", "hello", "10:00", true));
+    assert_eq!(desk.does(&reply()), [format!("send hi to {ANA} under A1")]);
+}
+
+#[test]
 fn scrolls_up_in_a_long_thread() {
     let mut desk = desk();
     desk.state().thread_end = Some("A2".into());
@@ -384,7 +391,8 @@ fn notices_elements_that_became_those_of_other_bubbles() {
     let names = ["T1", "P1", "P2", "P3", "P4"];
     let lines = names.map(|name| line(name, if name == "T1" { "hi" } else { "" }, "10:00", false));
     let mac = FakeMac::new(vec![Conversation { guid: ANA.into(), lines: lines.into(), ..Conversation::default() }]);
-    let all = Transcript { element: mac.element(Id::Transcript) }.bubbles().unwrap();
+    let screen = Screen::read(mac.element(Id::App)).unwrap();
+    let all = screen.transcript().unwrap().bubbles().unwrap();
     let shown = |places: &[usize]| places.iter().map(|place| all[*place].clone()).collect::<Vec<_>>();
     let anchor = mac.element(Id::Bubble("T1".into()));
     let conversation = [message(ANA, "T1", "hi", 0, false), photo("P1", 0, false)];

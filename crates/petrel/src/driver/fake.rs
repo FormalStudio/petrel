@@ -341,6 +341,7 @@ pub enum Id {
     Row(String),
     Title,
     Transcript,
+    Entry,
     Dismiss,
     Bubble(String),
     Text(String),
@@ -392,7 +393,7 @@ impl FakeElement {
                 }
                 let mut parts = vec![Id::List, Id::Title];
                 parts.extend(state.addressing.clone().unwrap_or_default().into_iter().map(Id::Token));
-                parts.push(Id::Transcript);
+                parts.extend([Id::Transcript, Id::Entry]);
                 if state.sheet.is_none() {
                     parts.push(Id::Field(state.view.clone()));
                 }
@@ -494,6 +495,7 @@ impl Element for FakeElement {
                 Id::List => "ConversationList",
                 Id::Title => "ConversationTitle",
                 Id::Transcript => "TranscriptCollectionView",
+                Id::Entry => "MessageEntryView",
                 Id::Bubble(_) => "Sticker",
                 Id::Text(_) => "CKBalloonTextView",
                 Id::Field(_) => "messageBodyField",
@@ -580,10 +582,16 @@ impl Element for FakeElement {
     fn frame(&self) -> Read<Rect> {
         let state = self.read()?;
         let (x, width) = match &self.id {
+            // The transcript extends behind the sidebar. A wide incoming bubble crosses its midpoint.
+            Id::Transcript => (0.0, 1024.0),
+            Id::Entry => (320.0, 704.0),
             Id::Bubble(guid) => {
-                (if state.line(&state.behind(guid)).ok_or(Unreadable)?.from_me { 1090.0 } else { 310.0 }, 200.0)
+                if state.line(&state.behind(guid)).ok_or(Unreadable)?.from_me {
+                    (804.0, 200.0)
+                } else {
+                    (340.0, 366.5)
+                }
             }
-            Id::Transcript => (300.0, 1000.0),
             _ => (0.0, 1300.0),
         };
         // Two on a row.

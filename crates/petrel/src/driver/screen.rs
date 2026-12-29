@@ -130,7 +130,9 @@ impl<E: Element> Screen<E> {
     }
 
     pub fn transcript(&self) -> Option<Transcript<E>> {
-        self.with_identifier("TranscriptCollectionView").map(|element| Transcript { element })
+        let element = self.with_identifier("TranscriptCollectionView")?;
+        let entry = self.with_identifier("MessageEntryView");
+        Some(Transcript { element, entry })
     }
 
     /// The buttons with that name.
@@ -195,6 +197,7 @@ pub fn recipients<E: Element>(nodes: &[Node<E>]) -> Read<Vec<String>> {
 /// The conversation as Messages shows it. There is no guid in it anywhere.
 pub struct Transcript<E> {
     pub element: E,
+    entry: Option<E>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -217,7 +220,9 @@ impl<E> Bubble<E> {
 impl<E: Element> Transcript<E> {
     /// Top to bottom.
     pub fn bubbles(&self) -> Read<Vec<Bubble<E>>> {
-        let whole = self.element.frame()?;
+        // The transcript extends behind the sidebar. The entry bar spans just the conversation,
+        // so even a wide incoming bubble is closer to its left edge than to its right.
+        let whole = self.entry.as_ref().unwrap_or(&self.element).frame()?;
         let mut bubbles = Vec::new();
         for node in everything(&self.element)?.into_iter().filter(|node| node.identifier == "Sticker") {
             let mut text = None;
