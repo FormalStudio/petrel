@@ -238,6 +238,10 @@ impl<E: Element> Transcript<E> {
             if label.contains(", Reply Preview, ") {
                 continue;
             }
+            // The line break Messages puts before a file that came alone has a bubble with nothing in it.
+            if text.as_ref().is_some_and(String::is_empty) {
+                continue;
+            }
             let bubble = Bubble { element: node.element, text, is_link: node.role == "AXLink", label, from_me: before > after };
             bubbles.push((frame.y, bubble));
         }
