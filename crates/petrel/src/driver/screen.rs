@@ -323,8 +323,37 @@ impl Look {
     }
 }
 
+impl Look {
+    /// For the log, which never has the text.
+    fn shape(&self) -> String {
+        let kind = match self.content {
+            Content::Text(_) => 'T',
+            Content::Link(_) => 'L',
+            Content::Other => 'O',
+        };
+        format!("{kind}{}{}", if self.from_me { '>' } else { '<' }, self.time)
+    }
+}
+
+impl<E> Bubble<E> {
+    /// For the log. The label ends in the time, after the name and the text.
+    fn shape(&self) -> String {
+        let kind = match (&self.text, self.is_link) {
+            (_, true) => 'L',
+            (Some(_), _) => 'T',
+            _ => 'O',
+        };
+        let end = self.label.rsplit(", ").next().unwrap_or_default();
+        let is_time = end.contains(':') && end.chars().all(|sign| !sign.is_alphabetic() || "APM".contains(sign));
+        format!("{kind}{}{}", if self.from_me { '>' } else { '<' }, if is_time { end } else { "?" })
+    }
+}
+
 /// Fewer than the messages that are read on either side.
 const ALIKE: usize = 20;
+
+/// How many of the looks around a message go in the log.
+const LOGGED: usize = 4;
 
 impl Sought {
     /// `near` is the conversation around the message, oldest first, and can hold others as well.
@@ -404,6 +433,19 @@ impl Sought {
             [.., (second, _), (most, _)] if second == most => None,
             found => found.last().map(|(_, place)| bubbles[*place].element.clone()),
         })
+    }
+
+    /// What it has to look like with what stands around it, top to bottom, and what the window showed
+    /// instead. For the log: a refusal has to say what did not fit.
+    pub fn shapes<E>(&self, shown: &[Bubble<E>]) -> (String, String) {
+        let shapes = |looks: &[Look]| looks.iter().take(LOGGED).map(Look::shape).collect::<Vec<_>>();
+        let mut wanted = shapes(&self.before);
+        wanted.reverse();
+        wanted.push(format!("[{}]", self.look.shape()));
+        wanted.extend(shapes(&self.after));
+        let anchor = self.anchor.as_ref().map(|(_, distance)| format!(" anchor {distance:+}")).unwrap_or_default();
+        let shown = shown.iter().map(Bubble::shape).collect::<Vec<_>>();
+        (wanted.join(" ") + &anchor, shown.join(" "))
     }
 
     /// How far down its anchor is, and what has to be right above and below it. `None` when so many look

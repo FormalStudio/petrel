@@ -42,6 +42,8 @@ pub fn parts(body: Body) -> Vec<Part> {
     for (index, attachment) in (next..).zip(left.into_iter().flatten()) {
         parts.push(Part::Attachment { index, attachment });
     }
+    // Messages puts a line break of its own before a file that came alone, as a part with no bubble.
+    parts.retain(|part| !matches!(part, Part::Text { runs, .. } if runs.iter().all(|run| run.text.trim().is_empty())));
     for gone in unsent_parts(body.summary) {
         if !parts.iter().any(|part| index(part) == gone) {
             parts.push(Part::Unsent { index: gone });

@@ -19,6 +19,8 @@ use super::{Action, Driver, Near, Refusal, states};
 const ACTION: Duration = Duration::from_secs(10);
 const WHOLE: Duration = Duration::from_secs(14);
 const PATIENCE: Duration = Duration::from_secs(5);
+/// How often an action starts while Messages cannot be read and nothing was done.
+const TRIES: u32 = 3;
 /// How much of that time has to be left to bring Messages to the front and use it there.
 const FORWARD: Duration = Duration::from_secs(3);
 /// How long an open menu may take to show all of its items.
@@ -118,9 +120,18 @@ impl<S: System> Driver for Messages<S> {
     }
 
     fn perform(&mut self, action: &Action) -> Result<(), Refusal> {
-        self.begin();
-        let done = self.act(action);
-        self.step_back();
+        let mut tries = 0;
+        let done = loop {
+            self.begin();
+            let done = self.act(action);
+            self.step_back();
+            tries += 1;
+            // A Mac that is busy answers late. Nothing was done yet, so the action can start over.
+            if !matches!(done, Err(Trouble::Unreadable)) || self.acted.get() || tries == TRIES {
+                break done;
+            }
+            tracing::warn!(tries, "Messages could not be read, and the action starts over");
+        };
         done.map_err(|trouble| {
             let mut refusal = match trouble {
                 Trouble::Refused(refusal) => refusal,
@@ -1401,6 +1412,7 @@ impl<S: System> Messages<S> {
         let Some((anchor, _)) = &sought.anchor else { return refuse(ErrorCode::Ambiguous, NOT_CERTAIN) };
         let mut last = None;
         let mut asked: Option<Duration> = None;
+        let mut seen = None;
         let found = self.wait(NOT_CERTAIN, |screen| {
             let before = last.take();
             let Some(transcript) = screen.transcript() else { return Ok(None) };
@@ -1410,6 +1422,7 @@ impl<S: System> Messages<S> {
             let shown = transcript.bubbles()?;
             // Read after the window, which has a message later than the database.
             let sought = self.sought(message, sought.part, Some(anchor))?;
+            seen = Some(sought.shapes(&shown));
             // Another text can look like the one whose link was opened, so there is no other to count from.
             let Some((anchor, _)) = &sought.anchor else { return Ok(None) };
             let mut strip = self.strip.borrow_mut();
@@ -1443,6 +1456,9 @@ impl<S: System> Messages<S> {
             }
             Ok(if last == before { last.clone() } else { None })
         });
+        if found.is_err() {
+            not_told_apart(seen);
+        }
         found.map_err(ambiguous)
     }
 
@@ -1460,12 +1476,14 @@ impl<S: System> Messages<S> {
         self.mac.open(&message_link(&sought.guid, sought.part));
         let mut last: Option<S::Element> = None;
         let mut selected = false;
+        let mut seen = None;
         let found = self.wait(NOT_CERTAIN, |screen| {
             let mut found = None;
             if self.is_open(chat)?
                 && let Some(transcript) = screen.transcript()
                 && transcript.leave_thread()?.is_none()
             {
+                seen = Some(sought.shapes(&transcript.bubbles()?));
                 found = sought.find(&transcript)?;
             }
             selected = match &found {
@@ -1478,6 +1496,9 @@ impl<S: System> Messages<S> {
             last = found;
             Ok(if same && selected { last.clone() } else { None })
         });
+        if found.is_err() {
+            not_told_apart(seen);
+        }
         found.map_err(ambiguous)
     }
 
@@ -1653,6 +1674,14 @@ fn ambiguous(trouble: Trouble) -> Trouble {
             Refusal { code: ErrorCode::Ambiguous, ..refusal }.into()
         }
         other => other,
+    }
+}
+
+/// Says in the log what was looked for and what the window showed, as shapes without any text.
+fn not_told_apart(seen: Option<(String, String)>) {
+    match seen {
+        Some((wanted, shown)) => tracing::warn!(wanted, shown, "a message could not be told apart"),
+        None => tracing::warn!("a message could not be told apart: its chat never showed"),
     }
 }
 
