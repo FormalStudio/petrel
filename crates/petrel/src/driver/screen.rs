@@ -368,6 +368,13 @@ impl Sought {
         if message.parts.iter().any(|candidate| matches!(candidate, Part::Unsent { index } if *index == part)) {
             return refuse(ErrorCode::Invalid, "that part of the message was unsent");
         }
+        // A client that does not know the parts names the first, and Messages can count one with no bubble
+        // before the only one there is.
+        let mut shown = message.parts.iter().map(part_index).filter(|part| Look::new(mac, message, *part).is_some());
+        let part = match (Look::new(mac, message, part), shown.next(), shown.next()) {
+            (None, Some(only), None) => only,
+            _ => part,
+        };
         let Some(look) = Look::new(mac, message, part) else {
             return refuse(ErrorCode::NotFound, "the message has no such part");
         };

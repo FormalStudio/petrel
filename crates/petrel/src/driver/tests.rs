@@ -226,6 +226,15 @@ fn finds_a_photo_by_what_stands_around_it() {
 }
 
 #[test]
+fn takes_the_only_bubble_of_a_message_when_the_named_part_has_none() {
+    let mut video = photo("P1", 2, false);
+    video.parts = vec![Part::Attachment { index: 1, attachment: petrel_proto::Attachment::default() }];
+    let conversation = [message(ANA, "T1", "yeah", 2, true), video];
+    let (mut desk, reply) = replies_to(1, &conversation);
+    assert_eq!(desk.does(&reply), [format!("send hi to {ANA} under P1")]);
+}
+
+#[test]
 fn does_not_take_the_same_photo_in_another_chat() {
     for millis in [700, 6000] {
         let conversation = [photo("P1", 0, false), message(ANA, "T1", "merry christmas", 0, false)];
