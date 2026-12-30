@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use futures_util::StreamExt;
 use petrel_proto::{Event, EventBody, Failure, FeatureState, Hello, Info, Reached};
@@ -28,6 +29,19 @@ impl Driver for Nothing {
     }
 }
 
+/// Busy the first time it is asked.
+struct Slow(Arc<AtomicU32>);
+
+impl Driver for Slow {
+    fn features(&mut self) -> Vec<FeatureState> {
+        vec![FeatureState { feature: Feature::MarkRead, available: true, reason: None }]
+    }
+
+    fn perform(&mut self, _: &Action) -> Result<()> {
+        if self.0.fetch_add(1, Ordering::SeqCst) == 0 { Err(Refusal::new(ErrorCode::Busy, "in use")) } else { Ok(()) }
+    }
+}
+
 /// The whole server without its TLS, on a database of made up messages.
 struct Server {
     fixture: Fixture,
@@ -42,6 +56,10 @@ impl Server {
     }
 
     async fn with_webhook_hosts(named: Vec<String>) -> Self {
+        Self::with(named, Hands::new(|| Nothing).unwrap()).await
+    }
+
+    async fn with(named: Vec<String>, hands: Hands) -> Self {
         let fixture = Fixture::new();
         let messages = fixture.dir.join("Library/Messages");
         std::fs::create_dir_all(&messages).unwrap();
@@ -52,14 +70,7 @@ impl Server {
         }
         let paths = Paths::at(fixture.dir.clone(), fixture.dir.join("data")).unwrap();
         let journal = Journal::open(&paths.journal()).unwrap();
-        let app = App::new(
-            paths,
-            journal,
-            Hands::new(|| Nothing).unwrap(),
-            "secret".into(),
-            "27.3".into(),
-            Courier::new(named).unwrap(),
-        );
+        let app = App::new(paths, journal, hands, "secret".into(), "27.3".into(), Courier::new(named).unwrap());
         let watching = app.clone();
         std::thread::spawn(move || crate::runner::run(&watching));
         tokio::spawn(crate::outbox::run(app.clone()));
@@ -361,4 +372,25 @@ async fn locations_are_served_and_told() {
     assert_eq!(server.get::<Locations>("/locations").await, told);
     let map = "/map?latitude=99&longitude=0&width=300&height=160&span=800";
     assert_eq!(server.refused("GET", map, json!(null)).await, ErrorCode::Invalid);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_the_mac_was_too_busy_for_is_done_later() {
+    let asked = Arc::new(AtomicU32::new(0));
+    let counted = asked.clone();
+    let server = Server::with(Vec::new(), Hands::new(move || Slow(counted.clone())).unwrap()).await;
+    let waiting = || server.app.journal.wanted_reads().unwrap().len();
+
+    let answer = server.request("POST", &format!("/chats/{DM}/read")).json(&json!({"read": true})).send().await;
+    let answer = answer.unwrap();
+    assert_eq!(answer.status(), 202);
+    assert!(answer.json::<Chat>().await.unwrap().unread > 0);
+    assert_eq!(waiting(), 1);
+    crate::reads::go_round(&server.app).await.unwrap();
+    assert_eq!((asked.load(Ordering::SeqCst), waiting()), (2, 0));
+
+    // Nobody saw what came after the reader looked.
+    server.app.journal.want_read(DM, 0).unwrap();
+    crate::reads::go_round(&server.app).await.unwrap();
+    assert_eq!((asked.load(Ordering::SeqCst), waiting()), (2, 0));
 }

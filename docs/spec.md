@@ -157,7 +157,8 @@ System Settings. Its rules, in order of importance:
 2. **Never disturb a person.** It refuses while Messages is in front, or was used in the last
    15 s, or holds a draft. Keys only reach Messages in front, so for what needs them Petrel brings it there
    and puts back what was in front before. It refuses that while somebody uses the Mac at all, and steps
-   back at once when somebody starts to.
+   back at once when somebody starts to. Messages opens every window again that it had when it was quit, and
+   the driver works with one: while nobody is there it closes the others that hold no draft.
 3. **Say what happened.** Afterwards the result is read from chat.db. An action is done when the
    database says so.
 
@@ -299,7 +300,7 @@ them. It is opaque to clients.
 | `POST /v1/messages/{message}/edit` | `{part, text}` |
 | `POST /v1/messages/{message}/unsend` | `{part}` |
 | `POST /v1/messages/{message}/notify` | |
-| `POST /v1/chats/{chat}/read` | `{read}` |
+| `POST /v1/chats/{chat}/read` | `{read}`. 202 and the chat as it is when the Mac is too busy to mark it read now: Petrel keeps trying, until it is done or a newer message arrives in the chat, and the `chat` event tells when |
 | `POST /v1/chats/{chat}/typing` | `{typing}` |
 | `PUT /v1/chats/{chat}/name` | `{name}` |
 | `POST /v1/chats/{chat}/members`, `DELETE /v1/chats/{chat}/members/{address}` | `{address}` |

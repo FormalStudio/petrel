@@ -120,6 +120,7 @@ impl Journal {
              CREATE INDEX IF NOT EXISTS open_sends ON sends (state) WHERE state IN ('queued', 'handed');
              CREATE TABLE IF NOT EXISTS scheduled (
                  id TEXT PRIMARY KEY, chat TEXT NOT NULL, text TEXT NOT NULL, at INTEGER NOT NULL) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS reads (chat TEXT PRIMARY KEY, until INTEGER NOT NULL) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS webhooks (
                  id TEXT PRIMARY KEY, url TEXT NOT NULL, events TEXT NOT NULL, secret TEXT NOT NULL,
                  done INTEGER NOT NULL) WITHOUT ROWID;
@@ -420,6 +421,25 @@ impl Journal {
             self.publish(EventBody::Scheduled)?;
         }
         Ok(due.len())
+    }
+
+    // Chats that are still to be marked read
+
+    /// `until` is the date of the last message the reader saw.
+    pub fn want_read(&self, chat: &str, until: Millis) -> Result<()> {
+        self.lock().execute("INSERT OR REPLACE INTO reads VALUES (?1, ?2)", params![chat, until]).map(drop)
+    }
+
+    pub fn wanted_reads(&self) -> Result<Vec<(String, Millis)>> {
+        let db = self.lock();
+        let mut statement = db.prepare_cached("SELECT chat, until FROM reads ORDER BY chat")?;
+        statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()
+    }
+
+    /// Without `until` whatever waits for the chat, with it only what was asked up to then.
+    pub fn forget_read(&self, chat: &str, until: Option<Millis>) -> Result<()> {
+        let sql = "DELETE FROM reads WHERE chat = ?1 AND (?2 IS NULL OR until = ?2)";
+        self.lock().execute(sql, params![chat, until]).map(drop)
     }
 
     // Webhooks

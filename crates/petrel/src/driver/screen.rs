@@ -74,6 +74,40 @@ pub fn first<E: Element>(root: &E, role: &str, most: usize) -> Read<Vec<E>> {
     Ok(found)
 }
 
+pub const SEVERAL_WINDOWS: &str = "Messages has more than one window open on the Mac";
+
+fn is_window<E>(node: &Node<E>) -> bool {
+    node.role == "AXWindow" && node.identifier == "SceneWindow"
+}
+
+/// The windows of Messages that show conversations.
+pub fn scene_windows<E: Element>(app: &E) -> Read<Vec<E>> {
+    let mut found = Vec::new();
+    for child in app.children()? {
+        if child.role()? == "AXWindow" && child.identifier()? == "SceneWindow" {
+            found.push(child);
+        }
+    }
+    Ok(found)
+}
+
+/// Whether nobody began anything in a window: no text in a field, nobody addressed, nothing open over it.
+pub fn holds_nothing<E: Element>(window: &E) -> Read<bool> {
+    let nodes = everything(window)?;
+    let mut addresses = false;
+    for node in &nodes {
+        if ["AXMenu", "AXSheet", "AXPopover"].contains(&node.role.as_str()) {
+            return Ok(false);
+        }
+        let is_field = ["messageBodyField", "To:"].contains(&node.identifier.as_str());
+        if is_field && !node.element.value()?.is_empty() {
+            return Ok(false);
+        }
+        addresses |= node.identifier == "To:";
+    }
+    Ok(named_buttons(&nodes, "Send edit")?.is_empty() && !(addresses && !recipients(&nodes)?.is_empty()))
+}
+
 pub struct Screen<E> {
     pub app: E,
     pub window: E,
@@ -93,13 +127,13 @@ impl<E: Element> Screen<E> {
             return refuse(ErrorCode::Unavailable, "Messages on the Mac has to run in English");
         }
         let nodes = everything(&app)?;
-        let mut windows = nodes.iter().filter(|node| node.role == "AXWindow" && node.identifier == "SceneWindow");
+        let mut windows = nodes.iter().filter(|node| is_window(node));
         let Some(window) = windows.next().map(|node| node.element.clone()) else {
             return refuse(ErrorCode::Unavailable, "Messages has no window open on the Mac");
         };
         // A second one shows a chat that the preferences do not name.
         if windows.next().is_some() {
-            return refuse(ErrorCode::Busy, "Messages has more than one window open on the Mac");
+            return refuse(ErrorCode::Busy, SEVERAL_WINDOWS);
         }
         Ok(Self { app, window, nodes })
     }

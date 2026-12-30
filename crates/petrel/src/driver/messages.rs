@@ -8,8 +8,9 @@ use std::time::Duration;
 use petrel_proto::{Chat, ErrorCode, FeatureState, Message, ReactionKind};
 
 use super::screen::{
-    Node, Place, Screen, Sought, Strip, Trouble, chat_identifier, chat_in_item, everything, first, named_buttons,
-    normalized, part_index, recipients, refuse, same_chat, same_emoji, shows_address,
+    Node, Place, SEVERAL_WINDOWS, Screen, Sought, Strip, Trouble, chat_identifier, chat_in_item, everything, first,
+    holds_nothing, named_buttons, normalized, part_index, recipients, refuse, same_chat, same_emoji, scene_windows,
+    shows_address,
 };
 use super::system::{Element, Key, NoDiskAccess, Read, System};
 use super::{Action, Driver, Near, Refusal, states};
@@ -1188,14 +1189,21 @@ impl<S: System> Messages<S> {
     // Whoever is at the Mac
 
     fn somebody_is_here(&self, screen: &Screen<S::Element>) -> Read<bool> {
+        self.somebody_is_at(&screen.app, std::slice::from_ref(&screen.window))
+    }
+
+    fn somebody_is_at(&self, app: &S::Element, windows: &[S::Element]) -> Read<bool> {
         let used = self.mac.since_input() < RECENTLY;
         // The keys of the driver do not count as input.
         if self.in_front.get().is_some() {
             return Ok(used);
         }
-        let in_front = screen.app.flag("AXFrontmost")?.unwrap_or(false);
+        let in_front = app.flag("AXFrontmost")?.unwrap_or(false);
         // A window can be scrolled without coming to the front.
-        let pointed_at = used && screen.window.frame()?.contains(self.mac.pointer());
+        let mut pointed_at = false;
+        for window in windows {
+            pointed_at |= used && window.frame()?.contains(self.mac.pointer());
+        }
         if self.mac.on_console() {
             return Ok(in_front || self.mac.since_in_front() < RECENTLY || pointed_at);
         }
@@ -1245,8 +1253,63 @@ impl<S: System> Messages<S> {
         Ok(item.is_some_and(|item| item == chat || chat_in_item(&item).is_some_and(|open| same_chat(open, chat))))
     }
 
+    /// Messages opens every window again that it had when it was quit, and a second one that nobody is
+    /// there to close would stop every action from then on. The ones that hold nothing are closed, and
+    /// the main one stays.
+    fn one_window(&self) -> Done {
+        let Some(app) = self.mac.messages() else { return Ok(()) };
+        let windows = self.settled(|| Ok(scene_windows(&app)?))?;
+        if windows.len() < 2 {
+            return Ok(());
+        }
+        if self.somebody_is_at(&app, &windows)? {
+            return refuse(ErrorCode::Busy, BUSY);
+        }
+        let mut kept = None;
+        let mut spare = Vec::new();
+        for window in windows {
+            if holds_nothing(&window)? {
+                spare.push(window);
+            } else if kept.replace(window).is_some() {
+                return refuse(ErrorCode::Busy, SEVERAL_WINDOWS);
+            }
+        }
+        if kept.is_none() {
+            let mut main = 0;
+            for (place, window) in spare.iter().enumerate().rev() {
+                if window.flag("AXMain")? == Some(true) {
+                    main = place;
+                }
+            }
+            spare.remove(main);
+        }
+        for window in &spare {
+            // The last look, as before every step that changes something.
+            if self.somebody_is_at(&app, &scene_windows(&app)?)? {
+                return refuse(ErrorCode::Busy, BUSY);
+            }
+            if !holds_nothing(window)? {
+                return refuse(ErrorCode::Busy, SEVERAL_WINDOWS);
+            }
+            let closes = window.elements("AXCloseButton")?.first().is_some_and(|button| button.perform("AXPress"));
+            if !closes {
+                return refuse(ErrorCode::Busy, SEVERAL_WINDOWS);
+            }
+        }
+        let start = self.mac.now();
+        while scene_windows(&app)?.len() > 1 {
+            if self.mac.now() > start + Duration::from_secs(2) {
+                return refuse(ErrorCode::Busy, SEVERAL_WINDOWS);
+            }
+            self.mac.sleep(STEP);
+        }
+        self.mac.sleep(SETTLE);
+        Ok(())
+    }
+
     /// Makes sure nobody is there and nothing is half done, and gives the chat to come back to.
     fn arrive(&self) -> Done<Option<String>> {
+        self.one_window()?;
         let typing = self.typing.borrow().as_ref().map(|typing| typing.chat.guid.clone());
         if let Some(chat) = typing
             && self.is_open(&chat)?

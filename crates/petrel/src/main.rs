@@ -14,6 +14,7 @@ mod listener;
 mod maps;
 mod media;
 mod outbox;
+mod reads;
 mod runner;
 mod script;
 mod stream;
@@ -167,6 +168,7 @@ async fn serve(paths: Paths) -> Result<()> {
     });
     let sending = tokio::spawn(outbox::run(app.clone()));
     tokio::spawn(webhooks::run(app.clone()));
+    tokio::spawn(reads::run(app.clone()));
     let (finding, runtime) = (app.clone(), tokio::runtime::Handle::current());
     std::thread::Builder::new().name("find my".into()).spawn(move || findmy::run(&finding, &runtime))?;
 

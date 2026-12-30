@@ -567,7 +567,7 @@ fn leaves_messages_alone_while_somebody_uses_it() {
         |state| state.menu = Some(MenuOf::Title),
         |state| state.editing = Some(("H1".into(), "hello".into())),
         |state| state.addressing = Some(vec!["a@example.com".into()]),
-        |state| state.windows = 2,
+        |state| (state.windows, state.spare) = (2, "unfinished".into()),
         |state| state.picker = Some(Picker::default()),
     ];
     for (which, using) in uses.into_iter().enumerate() {
@@ -582,6 +582,19 @@ fn leaves_messages_alone_while_somebody_uses_it() {
     let mut long_ago = desk();
     (long_ago.state().left_front, long_ago.state().input) = (Some(Duration::from_secs(900)), Some(Duration::ZERO));
     assert_eq!(long_ago.does(&love()), ["heart A1"]);
+}
+
+#[test]
+fn closes_the_windows_that_hold_nothing_while_nobody_is_there() {
+    let mut desk = desk();
+    desk.state().windows = 3;
+    assert_eq!(desk.does(&love()), ["heart A1"]);
+    assert_eq!(desk.state().windows, 1);
+
+    let mut in_use = self::desk();
+    (in_use.state().windows, in_use.state().in_front) = (2, true);
+    in_use.refuses(&love(), ErrorCode::Busy);
+    assert_eq!(in_use.state().windows, 2);
 }
 
 #[test]

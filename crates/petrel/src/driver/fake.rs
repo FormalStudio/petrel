@@ -88,6 +88,8 @@ pub struct State {
     pub click: Option<Duration>,
     pub pointer: (f64, f64),
     pub windows: usize,
+    /// What is written in the field of every window after the first.
+    pub spare: String,
     pub link_takes: Duration,
     /// The chat links open, when it is not the one they are for.
     pub link_opens: Option<String>,
@@ -337,6 +339,8 @@ pub enum Id {
     MenuBar,
     MenuBarItem(&'static str),
     Window(usize),
+    Close(usize),
+    SpareField,
     List,
     Row(String),
     Title,
@@ -408,6 +412,7 @@ impl FakeElement {
                 parts.extend(state.menu.is_some().then_some(Id::Menu(state.opened)));
                 parts
             }
+            Id::Window(_) => vec![Id::SpareField],
             Id::List => state.chats.iter().map(|chat| Id::Row(chat.guid.clone())).collect(),
             Id::Transcript if state.addressing.is_some() => vec![],
             Id::Transcript => {
@@ -478,7 +483,7 @@ impl Element for FakeElement {
                 Id::Window(_) => "AXWindow",
                 Id::Title | Id::Dismiss | Id::SheetButton(_) | Id::Button(_) | Id::Person(_) => "AXButton",
                 Id::Text(_) => "AXTextArea",
-                Id::Editor | Id::Field(_) | Id::SheetField | Id::Search => "AXTextField",
+                Id::Editor | Id::Field(_) | Id::SpareField | Id::SheetField | Id::Search => "AXTextField",
                 Id::Token(_) | Id::SheetToken(_) => "AXPopUpButton",
                 Id::Menu(_) => "AXMenu",
                 Id::Item(_) => "AXMenuItem",
@@ -498,7 +503,7 @@ impl Element for FakeElement {
                 Id::Entry => "MessageEntryView",
                 Id::Bubble(_) => "Sticker",
                 Id::Text(_) => "CKBalloonTextView",
-                Id::Field(_) => "messageBodyField",
+                Id::Field(_) | Id::SpareField => "messageBodyField",
                 Id::Item(name) => name,
                 Id::SheetField if matches!(state.sheet, Some(Sheet::Add { .. })) => "To:",
                 Id::Header => "DetailsHeaderTitle",
@@ -527,6 +532,7 @@ impl Element for FakeElement {
             ("AXValue", Id::Field(guid)) => {
                 state.chats.iter().find(|chat| chat.guid == *guid).ok_or(Unreadable)?.draft.clone()
             }
+            ("AXValue", Id::SpareField) => state.spare.clone(),
             ("AXValue", Id::Editor) => state.editing.clone().ok_or(Unreadable)?.1,
             ("AXValue", Id::Search) => state.picker.clone().ok_or(Unreadable)?.query,
             ("AXValue", Id::SheetField) => match state.sheet.clone() {
@@ -547,6 +553,7 @@ impl Element for FakeElement {
         let mut state = self.read()?;
         Ok(match (attribute, &self.id) {
             ("AXFrontmost", Id::App) => Some(state.in_front),
+            ("AXMain", Id::Window(place)) => Some(*place == 0),
             ("AXSelected", Id::Bubble(guid)) => {
                 let guid = &state.behind(guid);
                 Some(state.marked.as_ref() == Some(guid) && state.line(guid).is_some_and(|line| !line.text.is_empty()))
@@ -566,6 +573,7 @@ impl Element for FakeElement {
         let mut state = self.read()?;
         let found = match (attribute, &self.id) {
             ("AXChildren", _) => self.children_of(&mut state),
+            ("AXCloseButton", Id::Window(place)) => vec![Id::Close(*place)],
             ("AXSelectedChildren", Id::List) if state.addressing.is_none() && state.shows_rows => {
                 vec![Id::Row(state.open.clone())]
             }
@@ -640,6 +648,8 @@ impl Element for FakeElement {
                     hook(&mut state);
                 }
             }
+            ("AXPress", Id::Close(place)) if *place > 0 && state.windows > 1 => state.windows -= 1,
+            ("AXPress", Id::Close(_)) => return false,
             ("AXCancel", Id::Menu(_)) => state.menu = None,
             ("AXCancel", Id::Dismiss) => state.thread = None,
             ("AXPress", Id::Item(_)) if state.menu.is_none() => return false,
@@ -768,6 +778,7 @@ impl FakeMac {
             click: None,
             pointer: (-1.0, -1.0),
             windows: 1,
+            spare: String::new(),
             link_takes: Duration::from_millis(250),
             link_opens: None,
             ignores_links: false,

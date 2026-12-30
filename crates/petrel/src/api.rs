@@ -602,14 +602,25 @@ async fn mark_read(
     State(app): Shared,
     Path(guid): Path<String>,
     Json(MarkRead { read }): Json<MarkRead>,
-) -> Result<Json<Chat>> {
+) -> Result<(StatusCode, Json<Chat>)> {
     app.need(if read { Feature::MarkRead } else { Feature::MarkUnread })?;
-    let chat = find_chat(&app, guid.clone()).await?;
+    let chat = find_chat(&app, guid).await?;
+    let guid = chat.guid.clone();
+    app.journal.forget_read(&guid, None)?;
     if read && chat.unread == 0 {
-        return Ok(Json(chat));
+        return Ok((StatusCode::OK, Json(chat)));
     }
+    let (waiting, sought) = (chat.clone(), guid.clone());
     let action = Action::MarkRead { chat, read };
-    Ok(Json(act(&app, action, move |db| Ok(db.chat(&guid)?.filter(|chat| (chat.unread == 0) == read))).await?))
+    match act(&app, action, move |db| Ok(db.chat(&sought)?.filter(|chat| (chat.unread == 0) == read))).await {
+        // The client has no later moment to ask again: the person read it now.
+        Err(refusal) if read && refusal.code == ErrorCode::Busy && !refusal.acted => {
+            let until = waiting.last_message.as_ref().map_or(0, |last| last.date);
+            app.journal.want_read(&guid, until)?;
+            Ok((StatusCode::ACCEPTED, Json(waiting)))
+        }
+        done => Ok((StatusCode::OK, Json(done?))),
+    }
 }
 
 async fn typing(State(app): Shared, Path(guid): Path<String>, Json(typing): Json<Typing>) -> Result<StatusCode> {
