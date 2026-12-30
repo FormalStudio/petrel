@@ -67,6 +67,7 @@ enum Handing {
 impl From<ScriptError> for Handing {
     fn from(error: ScriptError) -> Self {
         match error {
+            ScriptError::NoChat => Self::Refused(error.to_string()),
             ScriptError::Refused(reason) => Self::Refused(reason),
             ScriptError::Unclear(reason) => Self::Unclear(reason),
         }
@@ -92,15 +93,29 @@ async fn hand(app: &Arc<App>, job: &Job) -> std::result::Result<(), Handing> {
         Order::Chat { chat, message } => {
             let guid = chat.clone();
             let address = app.read(move |db| db.misfiled(&guid)).await?;
-            let target = address.as_deref().map_or(Target::Chat(chat), Target::Address);
-            if let Some(upload) = &message.upload {
-                let name = message.name.as_deref().unwrap_or("file");
-                let file = place(app, upload, &job.id, name)
-                    .map_err(|error| Handing::Refused(format!("the file cannot be given to Messages: {error}")))?;
-                return Ok(script::send(target, Content::File(&file)).await?);
-            }
-            let text = message.text.as_deref().unwrap_or_default();
-            Ok(script::send(target, Content::Text(text)).await?)
+            let content = match &message.upload {
+                Some(upload) => {
+                    let name = message.name.as_deref().unwrap_or("file");
+                    let file = place(app, upload, &job.id, name)
+                        .map_err(|error| Handing::Refused(format!("the file cannot be given to Messages: {error}")))?;
+                    Sent::File(file)
+                }
+                None => Sent::Text(message.text.as_deref().unwrap_or_default()),
+            };
+            let Some(address) = address else {
+                return match script::send(Target::Chat(chat), content.as_content()).await {
+                    // Scripts do not get every chat that is in the database under the id it has there.
+                    Err(ScriptError::NoChat) => {
+                        let guid = chat.clone();
+                        let address = app.read(move |db| db.direct_over_imessage(&guid)).await?;
+                        let address = address.ok_or(ScriptError::NoChat)?;
+                        tracing::warn!(id = job.id, "Messages does not have the chat, and its person gets it instead");
+                        Ok(script::send(Target::Address(&address), content.as_content()).await?)
+                    }
+                    answer => Ok(answer?),
+                };
+            };
+            Ok(script::send(Target::Address(&address), content.as_content()).await?)
         }
         Order::New { addresses, text } => match &addresses[..] {
             [address] => Ok(script::send(Target::Address(address), Content::Text(text)).await?),
@@ -109,6 +124,20 @@ async fn hand(app: &Arc<App>, job: &Job) -> std::result::Result<(), Handing> {
                 Ok(app.hands.perform(action).await?)
             }
         },
+    }
+}
+
+enum Sent<'a> {
+    Text(&'a str),
+    File(PathBuf),
+}
+
+impl Sent<'_> {
+    fn as_content(&self) -> Content<'_> {
+        match self {
+            Self::Text(text) => Content::Text(text),
+            Self::File(file) => Content::File(file),
+        }
     }
 }
 

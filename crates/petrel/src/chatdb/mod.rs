@@ -461,6 +461,12 @@ impl ChatDb {
         self.db.prepare_cached(sql)?.query_row([chat], |row| row.get(0)).optional()
     }
 
+    /// The address of the other person, for a chat of two over iMessage.
+    pub fn direct_over_imessage(&self, chat: &str) -> Result<Option<String>> {
+        let sql = "SELECT chat_identifier FROM chat WHERE guid = ?1 AND style = 45 AND service_name = 'iMessage'";
+        self.db.prepare_cached(sql)?.query_row([chat], |row| row.get(0)).optional()
+    }
+
     fn load_chats(&self, only: Option<&str>, with_last: bool) -> Result<Vec<Chat>> {
         let mut unread = HashMap::new();
         // A message that arrived on another device after the chat was read there is read as well.

@@ -138,6 +138,15 @@ fn a_chat_filed_as_rcs_is_misfiled_while_the_other_person_writes_over_imessage()
 }
 
 #[test]
+fn only_a_chat_of_two_over_imessage_has_an_address_to_send_to() {
+    let fixture = Fixture::new();
+    assert_eq!(fixture.open().direct_over_imessage(DM).unwrap().as_deref(), Some(ANA));
+    assert_eq!(fixture.open().direct_over_imessage(GROUP).unwrap(), None);
+    fixture.db.execute("UPDATE chat SET service_name = 'RCS'", []).unwrap();
+    assert_eq!(fixture.open().direct_over_imessage(DM).unwrap(), None);
+}
+
+#[test]
 fn paging_neither_skips_nor_repeats_messages_of_one_millisecond() {
     let fixture = Fixture::new();
     for n in 0..25 {

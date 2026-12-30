@@ -9,6 +9,9 @@ use tokio::process::Command;
 
 #[derive(Debug, PartialEq, thiserror::Error)]
 pub enum ScriptError {
+    /// Messages has no chat under the id it was given, and certainly did not get it.
+    #[error("Messages does not have this chat")]
+    NoChat,
     /// Messages certainly did not get it.
     #[error("{0}")]
     Refused(String),
@@ -194,7 +197,7 @@ fn explain(error: &str) -> ScriptError {
     let refused = |why: &str| ScriptError::Refused(why.to_owned());
     match number {
         Some(-1743) => refused(NOT_ALLOWED),
-        Some(-1728) => refused("Messages does not have this chat"),
+        Some(-1728) => ScriptError::NoChat,
         Some(-600 | -10810) => refused(NOT_RUNNING),
         Some(-2740 | -2741) => refused("the script is not valid"),
         Some(-1712) => ScriptError::Unclear("Messages did not answer".to_owned()),
@@ -218,7 +221,8 @@ mod tests {
     #[test]
     fn errors_say_whether_it_can_have_been_sent_and_quote_nothing() {
         let error = explain("12:40: execution error: Messages got an error: Can’t get chat id \"secret\". (-1728)\n");
-        assert_eq!(error, ScriptError::Refused("Messages does not have this chat".to_owned()));
+        assert_eq!(error, ScriptError::NoChat);
+        assert_eq!(error.to_string(), "Messages does not have this chat");
         // The connection is gone, which happens when Messages quits with the event in its hands.
         for unclear in ["AppleEvent timed out. (-1712)", "Connection is invalid. (-609)"] {
             assert!(matches!(explain(unclear), ScriptError::Unclear(_)));
