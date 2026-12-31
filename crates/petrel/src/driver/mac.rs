@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::fs::File;
 use std::mem::MaybeUninit;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -195,6 +195,8 @@ fn is_true(value: &CFType) -> Option<bool> {
 }
 
 pub struct ThisMac {
+    messages: PathBuf,
+    home: PathBuf,
     clock: Clock,
     /// When Messages was last seen in front.
     in_front: Arc<Mutex<Option<Instant>>>,
@@ -206,7 +208,7 @@ pub struct ThisMac {
 }
 
 impl ThisMac {
-    pub fn new() -> Self {
+    pub fn new(messages: PathBuf, home: PathBuf) -> Self {
         let in_front: Arc<Mutex<Option<Instant>>> = Arc::default();
         let seen = Arc::downgrade(&in_front);
         let is_ours = Arc::new(AtomicBool::new(false));
@@ -220,7 +222,7 @@ impl ThisMac {
                 thread::sleep(Duration::from_secs(1));
             }
         });
-        Self { clock: Clock::new(), in_front, is_ours, behind: Cell::default(), came: Cell::default() }
+        Self { messages, home, clock: Clock::new(), in_front, is_ours, behind: Cell::default(), came: Cell::default() }
     }
 }
 
@@ -398,6 +400,14 @@ impl System for ThisMac {
         self.behind.take();
         *self.in_front.lock().unwrap() = Some(Instant::now());
         self.is_ours.store(false, Ordering::Relaxed);
+    }
+
+    fn read_allowed(&self, guid: &str, through: Option<i64>) -> bool {
+        let chat = crate::chatdb::ChatDb::open(&self.messages, &self.home)
+            .and_then(|db| db.link_chat(super::screen::chat_identifier(guid)));
+        let Ok(Some(chat)) = chat else { return false };
+        super::screen::same_chat(&chat.guid, guid)
+            && (chat.unread == 0 || chat.last_message.is_some_and(|last| Some(last.date) <= through))
     }
 
     fn reopen(&self) {

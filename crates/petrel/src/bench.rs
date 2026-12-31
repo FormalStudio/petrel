@@ -52,8 +52,8 @@ fn measure(paths: &Paths, folder: &Path) -> Result<()> {
     let search = crate::chatdb::Search { text: "qqqqqqqq".to_owned(), limit: 50, ..Default::default() };
     report("a search that finds nothing", 500, 3, || Ok(db.search(&search)?))?;
 
-    let near = crate::chatdb::near(copy.messages(), copy.home.clone());
-    let hands = crate::act::Hands::new(move || crate::driver::open(Box::new(near.clone())))?;
+    let source = copy.clone();
+    let hands = crate::act::Hands::new(move || crate::driver::open(source.messages(), source.home.clone()))?;
     let app = App::new(
         copy.clone(),
         Journal::open(&copy.journal())?,

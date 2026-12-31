@@ -130,8 +130,8 @@ async fn serve(paths: Paths) -> Result<()> {
     let listener = listener::bind(&paths, &config)?;
     let address = listener.local_addr()?;
     let journal = Journal::open(&paths.journal())?;
-    let near = chatdb::near(paths.messages(), paths.home.clone());
-    let hands = act::Hands::new(move || driver::open(Box::new(near.clone())))?;
+    let source = paths.clone();
+    let hands = crate::act::Hands::new(move || crate::driver::open(source.messages(), source.home.clone()))?;
     let macos = std::process::Command::new("/usr/bin/sw_vers").arg("-productVersion").output();
     let macos = macos.map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned()).unwrap_or_default();
     let tls = RustlsConfig::from_config(Arc::new(identity.tls()?));

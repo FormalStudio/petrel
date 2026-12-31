@@ -88,6 +88,8 @@ pub struct State {
     pub click: Option<Duration>,
     pub pointer: (f64, f64),
     pub windows: usize,
+    pub hidden_windows: bool,
+    pub newest: i64,
     /// What is written in the field of every window after the first.
     pub spare: String,
     pub link_takes: Duration,
@@ -242,6 +244,11 @@ impl State {
         });
         if let Some(chat) = self.link_opens.clone().or(found.map(|chat| chat.guid.clone())) {
             self.show(&chat);
+            if self.hidden_windows
+                && let Some(open) = self.chats.iter_mut().find(|c| c.guid == chat)
+            {
+                open.unread = false;
+            }
             if let Some(message) = message {
                 if self.view_takes.is_zero() {
                     self.mark(message);
@@ -388,6 +395,7 @@ impl FakeElement {
 
     fn children_of(&self, state: &mut State) -> Vec<Id> {
         match &self.id {
+            Id::App if state.hidden_windows => vec![Id::App, Id::MenuBar],
             Id::App => (0..state.windows).map(Id::Window).chain([Id::MenuBar]).collect(),
             Id::MenuBar if state.english => ["File", "Edit", "View"].map(Id::MenuBarItem).to_vec(),
             Id::MenuBar => ["Archivo", "Edición"].map(Id::MenuBarItem).to_vec(),
@@ -778,6 +786,8 @@ impl FakeMac {
             click: None,
             pointer: (-1.0, -1.0),
             windows: 1,
+            hidden_windows: false,
+            newest: 0,
             spare: String::new(),
             link_takes: Duration::from_millis(250),
             link_opens: None,
@@ -876,6 +886,10 @@ impl System for FakeMac {
         let mut state = self.state.borrow_mut();
         state.left_front = Some(state.clock);
         state.forward -= 1;
+    }
+    fn read_allowed(&self, guid: &str, through: Option<i64>) -> bool {
+        let state = self.state.borrow();
+        state.chats.iter().any(|chat| chat.guid == guid && (!chat.unread || Some(state.newest) <= through))
     }
     fn reopen(&self) {
         let mut state = self.state.borrow_mut();

@@ -595,6 +595,79 @@ fn the_periodic_check_reopens_a_closed_window_without_selecting_a_chat() {
 }
 
 #[test]
+fn an_inaccessible_window_waits_for_accessibility_instead_of_reopening() {
+    let mut desk = desk();
+    desk.state().hidden_windows = true;
+    desk.state().windows = 2;
+    let read = Action::MarkRead { chat: chat(ANA), read: true };
+    desk.refuses(&read, ErrorCode::Busy);
+    assert_eq!(desk.state().windows, 2);
+    desk.state().hidden_windows = false;
+    desk.state().windows = 1;
+    desk.state().chats[1].unread = true;
+    assert_eq!(desk.does(&read), [format!("Mark as Read {ANA}")]);
+}
+
+#[test]
+fn off_console_a_link_reads_the_chat_and_returns_to_the_previous_one() {
+    let mut desk = desk();
+    desk.state().hidden_windows = true;
+    desk.state().on_console = false;
+    desk.state().chats[1].unread = true;
+    let read = Action::MarkRead { chat: chat(ANA), read: true };
+    desk.state().input = Some(desk.mac.now());
+    desk.refuses(&read, ErrorCode::Busy);
+    desk.state().input = None;
+    desk.state().chats[0].unread = true;
+    desk.refuses(&read, ErrorCode::Busy);
+    desk.state().chats[0].unread = false;
+    desk.refuses(&Action::MarkRead { chat: chat(ANA), read: false }, ErrorCode::Busy);
+    assert!(desk.state().log.is_empty());
+    desk.state().ignores_links = true;
+    desk.refuses(&read, ErrorCode::Busy);
+    desk.state().ignores_links = false;
+    desk.refuses(&read, ErrorCode::Busy);
+    desk.mac.sleep(Duration::from_secs(61));
+    desk.driver.idle();
+    desk.state().newest = i64::MAX;
+    desk.refuses(&read, ErrorCode::Busy);
+    desk.state().newest = 0;
+    assert!(desk.does(&read).is_empty());
+    assert!(!desk.state().chats[1].unread);
+    assert_eq!(desk.state().log, ["link groupid", "link groupid"]);
+}
+
+#[test]
+fn a_late_read_link_returns_only_while_the_previous_chat_is_still_read_and_nobody_is_there() {
+    for case in ["late", "input", "unread", "console", "other"] {
+        let mut desk = desk();
+        desk.state().hidden_windows = true;
+        desk.state().on_console = false;
+        desk.state().chats[1].unread = true;
+        desk.state().link_takes = Duration::from_secs(6);
+        if case == "other" {
+            desk.state().link_opens = Some(GROUP.into());
+        }
+        desk.refuses(&Action::MarkRead { chat: chat(ANA), read: true }, ErrorCode::Busy);
+        desk.mac.sleep(Duration::from_secs(2));
+        desk.state().link_takes = Duration::from_millis(100);
+        match case {
+            "input" => desk.state().input = Some(desk.mac.now()),
+            "unread" => desk.state().chats[0].unread = true,
+            "console" => desk.state().on_console = true,
+            _ => {}
+        }
+        desk.driver.idle();
+        let expected = match case {
+            "late" => HOME,
+            "other" => GROUP,
+            _ => ANA,
+        };
+        assert_eq!(desk.state().open, expected, "{case}");
+    }
+}
+
+#[test]
 fn reopens_a_closed_window_before_marking_a_chat_read() {
     let read = Action::MarkRead { chat: chat(ANA), read: true };
     let mut desk = desk();

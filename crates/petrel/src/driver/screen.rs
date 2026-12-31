@@ -44,7 +44,7 @@ pub fn everything<E: Element>(root: &E) -> Read<Vec<Node<E>>> {
     let mut left = vec![(root.clone(), false)];
     while let Some((element, in_popover)) = left.pop() {
         let role = element.role()?;
-        if role == "AXMenuBar" {
+        if role == "AXMenuBar" || (role == "AXApplication" && !found.is_empty()) {
             continue;
         }
         let identifier = element.identifier()?;
@@ -81,11 +81,14 @@ fn is_window<E>(node: &Node<E>) -> bool {
 }
 
 /// The windows of Messages that show conversations.
-pub fn scene_windows<E: Element>(app: &E) -> Read<Vec<E>> {
+pub fn scene_windows<E: Element>(app: &E) -> Result<Vec<E>, Trouble> {
     let mut found = Vec::new();
     for child in app.children()? {
-        if child.role()? == "AXWindow" && child.identifier()? == "SceneWindow" {
-            found.push(child);
+        match child.role()?.as_str() {
+            // In a disconnected session Accessibility can return the app itself in place of its window.
+            "AXApplication" => return refuse(ErrorCode::Busy, "Accessibility cannot see the Messages window"),
+            "AXWindow" if child.identifier()? == "SceneWindow" => found.push(child),
+            _ => {}
         }
     }
     Ok(found)

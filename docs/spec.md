@@ -159,7 +159,11 @@ System Settings. Its rules, in order of importance:
    and puts back what was in front before. It refuses that while somebody uses the Mac at all, and steps
    back at once when somebody starts to. Messages opens every window again that it had when it was quit, and
    the driver works with one. While nobody is there it reopens Messages in the background if the last
-   window was closed. It checks every minute and before acting. It closes spare windows that hold no draft.
+   window was closed. It checks every minute and before acting. If Accessibility returns the application
+   itself in place of its window, an idle session off the display can still open the conversation
+   through its link. This path cannot inspect drafts, so it never writes to the composer or presses keys.
+   Petrel checks the read in chat.db and keeps unconfirmed reads queued. It only returns to the
+   previous chat if that chat is still read. It closes spare windows that hold no draft.
 3. **Say what happened.** Afterwards the result is read from chat.db. An action is done when the
    database says so.
 

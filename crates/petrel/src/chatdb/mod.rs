@@ -153,6 +153,7 @@ struct Raw {
 }
 
 /// For who looks now and then, and wants what the database has at that moment.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn near(messages: PathBuf, home: PathBuf) -> impl Fn(&Message) -> Option<Vec<Message>> + Clone {
     move |message| ChatDb::open(&messages, &home).ok()?.snapshot(|db| db.near(message)).ok()
 }
@@ -465,6 +466,17 @@ impl ChatDb {
     pub fn direct_over_imessage(&self, chat: &str) -> Result<Option<String>> {
         let sql = "SELECT chat_identifier FROM chat WHERE guid = ?1 AND style = 45 AND service_name = 'iMessage'";
         self.db.prepare_cached(sql)?.query_row([chat], |row| row.get(0)).optional()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn link_chat(&self, identifier: &str) -> Result<Option<Chat>> {
+        // A groupid link carries no service, so it must name only one conversation.
+        let sql = "SELECT min(guid) FROM chat WHERE chat_identifier = ?1 COLLATE NOCASE HAVING count(*) = 1";
+        let guid = self.db.query_row(sql, [identifier], |row| row.get::<_, String>(0)).optional()?;
+        match guid {
+            Some(guid) => self.chat(&guid),
+            None => Ok(None),
+        }
     }
 
     fn load_chats(&self, only: Option<&str>, with_last: bool) -> Result<Vec<Chat>> {

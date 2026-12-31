@@ -108,6 +108,10 @@ pub trait System {
     fn step_back(&self) -> bool;
     /// Leaves Messages in front instead, for whoever uses it now.
     fn stay_in_front(&self);
+    fn read_allowed(&self, guid: &str, through: Option<i64>) -> bool;
+    fn is_read(&self, guid: &str) -> bool {
+        self.read_allowed(guid, None)
+    }
     fn reopen(&self);
     /// Has Messages open a link, without bringing it to the front.
     fn open(&self, link: &str);

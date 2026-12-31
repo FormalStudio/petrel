@@ -94,7 +94,15 @@ struct Typing {
     retry: Duration,
 }
 
+struct LinkReturn {
+    back: String,
+    target: String,
+    started: Duration,
+}
+
 pub struct Messages<S: System> {
+    returning: RefCell<Option<LinkReturn>>,
+    retry_link: Cell<Duration>,
     mac: S,
     until: Cell<Duration>,
     stop: Cell<Duration>,
@@ -154,6 +162,12 @@ impl<S: System> Driver for Messages<S> {
     }
 
     fn idle(&mut self) -> Option<Duration> {
+        if self.returning.borrow().is_some() {
+            self.finish_link();
+            if self.returning.borrow().is_some() {
+                return Some(Duration::from_millis(250));
+            }
+        }
         let due = self.typing.borrow().as_ref()?.due;
         if self.mac.now() >= due {
             self.begin();
@@ -168,6 +182,8 @@ impl<S: System> Messages<S> {
     pub fn new(mac: S, near: Near) -> Self {
         Self {
             mac,
+            returning: RefCell::default(),
+            retry_link: Cell::default(),
             until: Cell::default(),
             stop: Cell::default(),
             acted: Cell::default(),
@@ -528,7 +544,73 @@ impl<S: System> Messages<S> {
 
     // What is done to a chat
 
+    fn finish_link(&self) {
+        let Some(trip) = self.returning.take() else { return };
+        let elapsed = self.mac.now().saturating_sub(trip.started);
+        if elapsed > RECENTLY || self.mac.on_console() || self.mac.since_input() < elapsed {
+            return;
+        }
+        if self.is_open(&trip.back).unwrap_or(false) {
+            self.returning.replace(Some(trip));
+        } else if self.mac.is_read(&trip.back) && self.is_open(&trip.target).unwrap_or(false) {
+            self.mac.open(&chat_link(&trip.back));
+            let until = self.mac.now() + Duration::from_secs(2);
+            while self.mac.now() < until && !self.is_open(&trip.back).unwrap_or(false) {
+                self.mac.sleep(STEP);
+            }
+        }
+    }
+
+    fn read_by_link(&self, chat: &Chat) -> Done {
+        if self.mac.now() < self.retry_link.get() || self.returning.borrow().is_some() {
+            return refuse(ErrorCode::Busy, BUSY);
+        }
+        let Some(item) = self.open_item()? else { return refuse(ErrorCode::Busy, NO_CHAT) };
+        let Some(back) = chat_in_item(&item) else { return refuse(ErrorCode::Busy, DRAFT) };
+        let restore = !same_chat(back, &chat.guid);
+        let idle = || !self.mac.on_console() && self.mac.since_input() >= RECENTLY;
+        if !idle() || self.typing.borrow().is_some() || (restore && !self.mac.is_read(back)) {
+            return refuse(ErrorCode::Busy, BUSY);
+        }
+
+        // Opening the conversation can mark it read without a row action. Selection alone proves nothing.
+        let through = chat.last_message.as_ref().map(|message| message.date);
+        if !self.mac.read_allowed(&chat.guid, through) || !idle() || !self.is_open(back)? {
+            return refuse(ErrorCode::Busy, BUSY);
+        }
+        if restore {
+            self.returning.replace(Some(LinkReturn {
+                back: back.to_owned(),
+                target: chat.guid.clone(),
+                started: self.mac.now(),
+            }));
+        }
+        self.mac.open(&chat_link(&chat.guid));
+        let until = self.mac.now() + PATIENCE;
+        let mut confirmed = false;
+        while idle() && self.mac.now() < until {
+            self.mac.sleep(Duration::from_millis(100));
+            if self.is_open(&chat.guid)? && self.mac.is_read(&chat.guid) {
+                confirmed = true;
+                break;
+            }
+        }
+        self.finish_link();
+        if confirmed {
+            return Ok(());
+        }
+        self.retry_link.set(self.mac.now() + Duration::from_secs(60));
+        refuse(ErrorCode::Busy, "Messages has not marked the conversation read yet")
+    }
+
     fn mark_read(&self, chat: &Chat, read: bool) -> Done {
+        if read
+            && !self.mac.on_console()
+            && let Some(app) = self.mac.messages()
+            && matches!(scene_windows(&app), Err(Trouble::Refused(_)))
+        {
+            return self.read_by_link(chat);
+        }
         let (wanted, other) =
             if read { ("Mark as Read", "Mark as Unread") } else { ("Mark as Unread", "Mark as Read") };
         self.at_row(chat, |row| {
@@ -1264,7 +1346,7 @@ impl<S: System> Messages<S> {
     }
 
     fn ensure_window(&self, app: &S::Element) -> Done<Vec<S::Element>> {
-        let mut windows = self.settled(|| Ok(scene_windows(app)?))?;
+        let mut windows = self.settled(|| scene_windows(app))?;
         if windows.is_empty() {
             if self.somebody_is_at(app, &windows)? {
                 return refuse(ErrorCode::Busy, BUSY);

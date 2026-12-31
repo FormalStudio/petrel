@@ -1,6 +1,7 @@
 //! Works the Messages window through the Accessibility API, for what Messages does not let scripts do.
 //! `docs/spec.md` has its rules.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use petrel_proto::{Chat, ErrorCode, Feature, FeatureState, Message, ReactionKind};
@@ -44,16 +45,18 @@ pub fn on_console() -> bool {
 }
 
 /// Reads the conversation around a message as it is now, oldest first.
+#[cfg(any(test, target_os = "macos"))]
 pub type Near = Box<dyn Fn(&Message) -> Option<Vec<Message>>>;
 
 /// The driver of this Mac. It has to be made on the thread it is used on.
 #[cfg(target_os = "macos")]
-pub fn open(near: Near) -> impl Driver {
-    messages::Messages::new(mac::ThisMac::new(), near)
+pub fn open(messages: PathBuf, home: PathBuf) -> impl Driver {
+    let near = crate::chatdb::near(messages.clone(), home.clone());
+    messages::Messages::new(mac::ThisMac::new(messages, home), Box::new(near))
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn open(_: Near) -> impl Driver {
+pub fn open(_: PathBuf, _: PathBuf) -> impl Driver {
     NoMac
 }
 

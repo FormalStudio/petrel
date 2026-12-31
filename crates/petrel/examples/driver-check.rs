@@ -72,7 +72,7 @@ fn main() -> Result<()> {
     if !in_group {
         steps.remove(0);
     }
-    let mut check = Check { driver: Box::new(driver::open(Box::new(chatdb::near(messages, home)))), db, own, in_group };
+    let mut check = Check { driver: Box::new(driver::open(messages, home)), db, own, in_group };
     for state in check.driver.features() {
         println!("{:?}: {}", state.feature, state.reason.as_deref().unwrap_or("available"));
     }
