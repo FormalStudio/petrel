@@ -401,16 +401,11 @@ impl System for ThisMac {
     }
 
     fn reopen(&self) {
-        autoreleasepool(|_| {
-            let workspace = NSWorkspace::sharedWorkspace();
-            let Some(app) = workspace.URLForApplicationWithBundleIdentifier(&NSString::from_str(MESSAGES)) else {
-                return;
-            };
-            let quietly = NSWorkspaceOpenConfiguration::configuration();
-            quietly.setActivates(false);
-            quietly.setAddsToRecentItems(false);
-            workspace.openApplicationAtURL_configuration_completionHandler(&app, &quietly, None);
-        });
+        match std::process::Command::new("/usr/bin/open").args(["-g", "-a", "Messages"]).status() {
+            Ok(status) if status.success() => {}
+            Ok(status) => tracing::warn!(%status, "could not reopen Messages"),
+            Err(error) => tracing::warn!(%error, "could not run open"),
+        }
     }
 
     fn open(&self, link: &str) {
