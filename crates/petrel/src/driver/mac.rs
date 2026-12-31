@@ -400,6 +400,19 @@ impl System for ThisMac {
         self.is_ours.store(false, Ordering::Relaxed);
     }
 
+    fn reopen(&self) {
+        autoreleasepool(|_| {
+            let workspace = NSWorkspace::sharedWorkspace();
+            let Some(app) = workspace.URLForApplicationWithBundleIdentifier(&NSString::from_str(MESSAGES)) else {
+                return;
+            };
+            let quietly = NSWorkspaceOpenConfiguration::configuration();
+            quietly.setActivates(false);
+            quietly.setAddsToRecentItems(false);
+            workspace.openApplicationAtURL_configuration_completionHandler(&app, &quietly, None);
+        });
+    }
+
     fn open(&self, link: &str) {
         autoreleasepool(|_| {
             let workspace = NSWorkspace::sharedWorkspace();

@@ -158,7 +158,8 @@ System Settings. Its rules, in order of importance:
    15 s, or holds a draft. Keys only reach Messages in front, so for what needs them Petrel brings it there
    and puts back what was in front before. It refuses that while somebody uses the Mac at all, and steps
    back at once when somebody starts to. Messages opens every window again that it had when it was quit, and
-   the driver works with one: while nobody is there it closes the others that hold no draft.
+   the driver works with one. While nobody is there it reopens Messages in the background if the last
+   window was closed. It checks every minute and before acting. It closes spare windows that hold no draft.
 3. **Say what happened.** Afterwards the result is read from chat.db. An action is done when the
    database says so.
 

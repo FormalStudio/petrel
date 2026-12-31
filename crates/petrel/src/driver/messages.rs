@@ -117,6 +117,16 @@ pub struct Messages<S: System> {
 impl<S: System> Driver for Messages<S> {
     fn features(&mut self) -> Vec<FeatureState> {
         let obstacle = self.obstacle();
+        if obstacle.is_none()
+            && let Some(app) = self.mac.messages()
+        {
+            self.mac.stop_at(self.mac.now() + PATIENCE);
+            if let Err(Trouble::Refused(reason)) = self.ensure_window(&app)
+                && reason.message != BUSY
+            {
+                tracing::warn!(reason = reason.message, "Messages has no usable window");
+            }
+        }
         states(|_| obstacle.clone())
     }
 
@@ -1253,12 +1263,32 @@ impl<S: System> Messages<S> {
         Ok(item.is_some_and(|item| item == chat || chat_in_item(&item).is_some_and(|open| same_chat(open, chat))))
     }
 
+    fn ensure_window(&self, app: &S::Element) -> Done<Vec<S::Element>> {
+        let mut windows = self.settled(|| Ok(scene_windows(app)?))?;
+        if windows.is_empty() {
+            if self.somebody_is_at(app, &windows)? {
+                return refuse(ErrorCode::Busy, BUSY);
+            }
+            tracing::info!("reopening the closed Messages window");
+            self.mac.reopen();
+            let start = self.mac.now();
+            while windows.is_empty() {
+                if self.mac.now() > start + Duration::from_secs(2) {
+                    return refuse(ErrorCode::Busy, "Messages has not opened a window yet");
+                }
+                self.mac.sleep(STEP);
+                windows = scene_windows(app)?;
+            }
+        }
+        Ok(windows)
+    }
+
     /// Messages opens every window again that it had when it was quit, and a second one that nobody is
     /// there to close would stop every action from then on. The ones that hold nothing are closed, and
     /// the main one stays.
     fn one_window(&self) -> Done {
         let Some(app) = self.mac.messages() else { return Ok(()) };
-        let windows = self.settled(|| Ok(scene_windows(&app)?))?;
+        let windows = self.ensure_window(&app)?;
         if windows.len() < 2 {
             return Ok(());
         }

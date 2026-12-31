@@ -129,7 +129,7 @@ impl<E: Element> Screen<E> {
         let nodes = everything(&app)?;
         let mut windows = nodes.iter().filter(|node| is_window(node));
         let Some(window) = windows.next().map(|node| node.element.clone()) else {
-            return refuse(ErrorCode::Unavailable, "Messages has no window open on the Mac");
+            return refuse(ErrorCode::Busy, "Messages has no window open on the Mac");
         };
         // A second one shows a chat that the preferences do not name.
         if windows.next().is_some() {

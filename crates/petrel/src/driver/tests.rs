@@ -585,6 +585,30 @@ fn leaves_messages_alone_while_somebody_uses_it() {
 }
 
 #[test]
+fn the_periodic_check_reopens_a_closed_window_without_selecting_a_chat() {
+    let mut desk = desk();
+    desk.state().windows = 0;
+    desk.driver.features();
+    assert_eq!(desk.state().windows, 1);
+    assert_eq!(desk.state().open, HOME);
+    assert!(desk.state().log.is_empty());
+}
+
+#[test]
+fn reopens_a_closed_window_before_marking_a_chat_read() {
+    let read = Action::MarkRead { chat: chat(ANA), read: true };
+    let mut desk = desk();
+    desk.state().windows = 0;
+    desk.state().chats[1].unread = true;
+    desk.state().in_front = true;
+    desk.refuses(&read, ErrorCode::Busy);
+    assert_eq!(desk.state().windows, 0);
+    desk.state().in_front = false;
+    assert_eq!(desk.does(&read), [format!("Mark as Read {ANA}")]);
+    assert_eq!(desk.state().windows, 1);
+}
+
+#[test]
 fn closes_the_windows_that_hold_nothing_while_nobody_is_there() {
     let mut desk = desk();
     desk.state().windows = 3;

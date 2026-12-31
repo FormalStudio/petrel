@@ -877,6 +877,11 @@ impl System for FakeMac {
         state.left_front = Some(state.clock);
         state.forward -= 1;
     }
+    fn reopen(&self) {
+        let mut state = self.state.borrow_mut();
+        let at = state.clock + state.link_takes;
+        state.later.push((at, Box::new(|state| state.windows = 1)));
+    }
     fn open(&self, link: &str) {
         let mut state = self.state.borrow_mut();
         if state.ignores_links {

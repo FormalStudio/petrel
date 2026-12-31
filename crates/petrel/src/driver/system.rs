@@ -108,6 +108,7 @@ pub trait System {
     fn step_back(&self) -> bool;
     /// Leaves Messages in front instead, for whoever uses it now.
     fn stay_in_front(&self);
+    fn reopen(&self);
     /// Has Messages open a link, without bringing it to the front.
     fn open(&self, link: &str);
     /// Gives Messages, and no other program, a press of a key. False when it is not in front: Messages
