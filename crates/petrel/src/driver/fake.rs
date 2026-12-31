@@ -89,6 +89,7 @@ pub struct State {
     pub pointer: (f64, f64),
     pub windows: usize,
     pub hidden_windows: bool,
+    pub needs_read_command: bool,
     pub newest: i64,
     /// What is written in the field of every window after the first.
     pub spare: String,
@@ -245,6 +246,7 @@ impl State {
         if let Some(chat) = self.link_opens.clone().or(found.map(|chat| chat.guid.clone())) {
             self.show(&chat);
             if self.hidden_windows
+                && !self.needs_read_command
                 && let Some(open) = self.chats.iter_mut().find(|c| c.guid == chat)
             {
                 open.unread = false;
@@ -345,6 +347,7 @@ pub enum Id {
     App,
     MenuBar,
     MenuBarItem(&'static str),
+    ConversationMenu,
     Window(usize),
     Close(usize),
     SpareField,
@@ -397,8 +400,13 @@ impl FakeElement {
         match &self.id {
             Id::App if state.hidden_windows => vec![Id::App, Id::MenuBar],
             Id::App => (0..state.windows).map(Id::Window).chain([Id::MenuBar]).collect(),
-            Id::MenuBar if state.english => ["File", "Edit", "View"].map(Id::MenuBarItem).to_vec(),
+            Id::MenuBar if state.english => ["File", "Edit", "View", "Conversation"].map(Id::MenuBarItem).to_vec(),
             Id::MenuBar => ["Archivo", "Edición"].map(Id::MenuBarItem).to_vec(),
+            Id::MenuBarItem("Conversation") => vec![Id::ConversationMenu],
+            Id::ConversationMenu => {
+                let single = if state.chat().unread { "Mark as Read" } else { "Mark as Unread" };
+                vec![Id::Item("Mark All as Read".into()), Id::Item(single.into())]
+            }
             Id::Window(0) => {
                 if state.picker.is_some() {
                     return vec![Id::Popover];
@@ -493,7 +501,7 @@ impl Element for FakeElement {
                 Id::Text(_) => "AXTextArea",
                 Id::Editor | Id::Field(_) | Id::SpareField | Id::SheetField | Id::Search => "AXTextField",
                 Id::Token(_) | Id::SheetToken(_) => "AXPopUpButton",
-                Id::Menu(_) => "AXMenu",
+                Id::Menu(_) | Id::ConversationMenu => "AXMenu",
                 Id::Item(_) => "AXMenuItem",
                 Id::Sheet(_) => "AXSheet",
                 Id::Popover => "AXPopover",
@@ -512,6 +520,8 @@ impl Element for FakeElement {
                 Id::Bubble(_) => "Sticker",
                 Id::Text(_) => "CKBalloonTextView",
                 Id::Field(_) | Id::SpareField => "messageBodyField",
+                Id::Item(name) if name == "Mark as Read" => "mark_as_read",
+                Id::Item(name) if name == "Mark All as Read" => "mark_all_as_read",
                 Id::Item(name) => name,
                 Id::SheetField if matches!(state.sheet, Some(Sheet::Add { .. })) => "To:",
                 Id::Header => "DetailsHeaderTitle",
@@ -660,6 +670,12 @@ impl Element for FakeElement {
             ("AXPress", Id::Close(_)) => return false,
             ("AXCancel", Id::Menu(_)) => state.menu = None,
             ("AXCancel", Id::Dismiss) => state.thread = None,
+            ("AXPress", Id::Item(name)) if name == "Mark as Read" && state.menu.is_none() => {
+                let chat = state.chat();
+                chat.unread = false;
+                let guid = chat.guid.clone();
+                state.log.push(format!("Mark as Read {guid}"));
+            }
             ("AXPress", Id::Item(_)) if state.menu.is_none() => return false,
             ("AXPress", Id::Item(name)) => state.choose(name),
             ("AXPress", Id::Button("Send edit")) => {
@@ -787,6 +803,7 @@ impl FakeMac {
             pointer: (-1.0, -1.0),
             windows: 1,
             hidden_windows: false,
+            needs_read_command: false,
             newest: 0,
             spare: String::new(),
             link_takes: Duration::from_millis(250),

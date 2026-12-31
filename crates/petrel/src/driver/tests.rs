@@ -638,6 +638,20 @@ fn off_console_a_link_reads_the_chat_and_returns_to_the_previous_one() {
 }
 
 #[test]
+fn the_conversation_menu_reads_only_the_requested_chat_when_selection_does_not() {
+    let mut desk = desk();
+    desk.state().hidden_windows = true;
+    desk.state().needs_read_command = true;
+    desk.state().on_console = false;
+    desk.state().chats[1].unread = true;
+    desk.state().chats[2].unread = true;
+    let read = Action::MarkRead { chat: chat(ANA), read: true };
+    assert_eq!(desk.does(&read), [format!("Mark as Read {ANA}")]);
+    assert!(!desk.state().chats[1].unread);
+    assert!(desk.state().chats[2].unread);
+}
+
+#[test]
 fn a_late_read_link_returns_only_while_the_previous_chat_is_still_read_and_nobody_is_there() {
     for case in ["late", "input", "unread", "console", "other"] {
         let mut desk = desk();

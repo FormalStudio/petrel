@@ -561,6 +561,30 @@ impl<S: System> Messages<S> {
         }
     }
 
+    fn read_command(&self) -> Read<Option<S::Element>> {
+        let Some(app) = self.mac.messages() else { return Ok(None) };
+        for bar in app.children()? {
+            if bar.role()? != "AXMenuBar" {
+                continue;
+            }
+            for menu in bar.children()? {
+                if menu.title()? != "Conversation" {
+                    continue;
+                }
+                for node in everything(&menu)? {
+                    if node.role == "AXMenuItem"
+                        && node.identifier == "mark_as_read"
+                        && node.element.title()? == "Mark as Read"
+                        && node.element.enabled()?
+                    {
+                        return Ok(Some(node.element));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
     fn read_by_link(&self, chat: &Chat) -> Done {
         if self.mac.now() < self.retry_link.get() || self.returning.borrow().is_some() {
             return refuse(ErrorCode::Busy, BUSY);
@@ -588,11 +612,26 @@ impl<S: System> Messages<S> {
         self.mac.open(&chat_link(&chat.guid));
         let until = self.mac.now() + PATIENCE;
         let mut confirmed = false;
+        let mut pressed = false;
         while idle() && self.mac.now() < until {
             self.mac.sleep(Duration::from_millis(100));
-            if self.is_open(&chat.guid)? && self.mac.is_read(&chat.guid) {
+            if !self.is_open(&chat.guid)? {
+                continue;
+            }
+            if self.mac.is_read(&chat.guid) {
                 confirmed = true;
                 break;
+            }
+            // The menu bar still works when Accessibility hides the conversation list.
+            if !pressed
+                && let Ok(Some(command)) = self.read_command()
+                && self.mac.read_allowed(&chat.guid, through)
+                && idle()
+                && self.is_open(&chat.guid)?
+                && command.identifier().is_ok_and(|id| id == "mark_as_read")
+            {
+                pressed = true;
+                command.perform("AXPress");
             }
         }
         self.finish_link();

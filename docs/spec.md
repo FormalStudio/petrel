@@ -162,7 +162,8 @@ System Settings. Its rules, in order of importance:
    window was closed. It checks every minute and before acting. If Accessibility returns the application
    itself in place of its window, an idle session off the display can still open the conversation
    through its link. This path cannot inspect drafts, so it never writes to the composer or presses keys.
-   Petrel checks the read in chat.db and keeps unconfirmed reads queued. It only returns to the
+   When selection leaves the chat unread, Petrel checks the selection again and presses the
+   Conversation menu's single-chat Mark as Read command. It checks chat.db and queues unconfirmed reads. It only returns to the
    previous chat if that chat is still read. It closes spare windows that hold no draft.
 3. **Say what happened.** Afterwards the result is read from chat.db. An action is done when the
    database says so.
