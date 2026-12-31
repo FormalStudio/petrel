@@ -80,6 +80,14 @@ pub trait Element: Clone + PartialEq {
     }
 }
 
+#[derive(serde::Deserialize)]
+pub struct NotifyButton {
+    pub pid: i32,
+    pub window: u32,
+    pub x: f64,
+    pub y: f64,
+}
+
 pub trait System {
     type Element: Element;
 
@@ -112,6 +120,10 @@ pub trait System {
     fn is_read(&self, guid: &str) -> bool {
         self.read_allowed(guid, None)
     }
+    fn can_leave_for_notify(&self, guid: &str) -> bool;
+    fn can_notify(&self, message: &petrel_proto::Message) -> bool;
+    fn notify_button(&self, text: &str) -> Result<NotifyButton, &'static str>;
+    fn click_notify(&self, button: NotifyButton) -> bool;
     fn reopen(&self);
     /// Has Messages open a link, without bringing it to the front.
     fn open(&self, link: &str);

@@ -64,6 +64,9 @@ if [ -z "$identity" ]; then
 fi
 # The hardened runtime keeps other programs of this account from loading code into the app and
 # using its permissions.
+mkdir -p "$app/Contents/Helpers"
+swiftc -target arm64-apple-macos27.0 -parse-as-library -O "$root/packaging/Notify.swift" -o "$app/Contents/Helpers/Notify"
+codesign --force --options runtime --sign "$identity" "$app/Contents/Helpers/Notify"
 codesign --force --options runtime --entitlements "$root/packaging/entitlements.plist" --sign "$identity" "$app"
 codesign --verify --strict "$app"
 codesign -d -r- "$app" 2>&1 | sed -n 's/^designated => /requirement: /p'

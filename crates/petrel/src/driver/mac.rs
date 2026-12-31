@@ -13,7 +13,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use objc2::rc::autoreleasepool;
-use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
+use objc2_app_kit::{
+    NSApplicationActivationOptions, NSEvent, NSEventModifierFlags, NSEventType, NSRunningApplication, NSWorkspace,
+    NSWorkspaceOpenConfiguration,
+};
 #[allow(deprecated)]
 use objc2_application_services::{
     AXError, AXIsProcessTrustedWithOptions, AXUIElement, AXValue, AXValueType, GetFrontProcess, GetProcessPID,
@@ -23,11 +26,14 @@ use objc2_core_foundation::{
     CFString, CFType, CGPoint, CGRect, ConcreteType,
 };
 use objc2_core_graphics::{
-    CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventType, CGSessionCopyCurrentDictionary,
+    CGDisplayBounds, CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventType, CGMainDisplayID,
+    CGSessionCopyCurrentDictionary,
 };
-use objc2_foundation::{NSArray, NSDate, NSDateFormatter, NSDateFormatterStyle, NSString, NSTimeZone, NSURL};
+use objc2_foundation::{
+    NSArray, NSDate, NSDateFormatter, NSDateFormatterStyle, NSProcessInfo, NSString, NSTimeZone, NSURL,
+};
 
-use super::system::{Element, Key, NoDiskAccess, Read, Rect, System, Unreadable};
+use super::system::{Element, Key, NoDiskAccess, NotifyButton, Read, Rect, System, Unreadable};
 
 const MESSAGES: &str = "com.apple.MobileSMS";
 /// Messages answers in a few milliseconds, or is stuck.
@@ -408,6 +414,76 @@ impl System for ThisMac {
         let Ok(Some(chat)) = chat else { return false };
         super::screen::same_chat(&chat.guid, guid)
             && (chat.unread == 0 || chat.last_message.is_some_and(|last| Some(last.date) <= through))
+    }
+
+    fn can_leave_for_notify(&self, guid: &str) -> bool {
+        // A previous transcript with its own button can linger after the selection changes.
+        let Ok(db) = crate::chatdb::ChatDb::open(&self.messages, &self.home) else { return false };
+        let Ok(Some(chat)) = db.link_chat(super::screen::chat_identifier(guid)) else { return false };
+        super::screen::same_chat(&chat.guid, guid)
+            && chat.unread == 0
+            && matches!(db.pending_notify(&chat.guid), Ok(false))
+    }
+
+    fn can_notify(&self, message: &petrel_proto::Message) -> bool {
+        let chat = crate::chatdb::ChatDb::open(&self.messages, &self.home)
+            .and_then(|db| db.link_chat(super::screen::chat_identifier(&message.chat)));
+        let Ok(Some(chat)) = chat else { return false };
+        chat.guid == message.chat
+            && chat.unread == 0
+            && chat.last_message.is_some_and(|last| {
+                last.guid == message.guid
+                    && last.from_me
+                    && last.delivered_quietly
+                    && !last.notified
+                    && last.unsent_at.is_none()
+            })
+    }
+
+    fn notify_button(&self, text: &str) -> Result<NotifyButton, &'static str> {
+        let missing = "Petrel needs its bundled Notify helper";
+        let exe = std::env::current_exe().map_err(|_| missing)?;
+        let helper = exe.parent().and_then(Path::parent).ok_or(missing)?.join("Helpers/Notify");
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut child =
+            Command::new(helper).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().map_err(|_| missing)?;
+        if let Some(mut input) = child.stdin.take() {
+            let _ = input.write_all(text.as_bytes());
+        }
+        let output = child.wait_with_output().map_err(|_| missing)?;
+        match output.status.code() {
+            Some(0) => serde_json::from_slice(&output.stdout).map_err(|_| "Messages returned no button"),
+            Some(2) => Err("Allow Petrel to record the screen on the Mac to locate Notify Anyway"),
+            Some(3) => Err("Messages does not offer Notify Anyway for this message"),
+            _ => Err("Petrel could not read the Messages window"),
+        }
+    }
+
+    fn click_notify(&self, button: NotifyButton) -> bool {
+        autoreleasepool(|_| {
+            // AppKit flips Y against the primary screen. Messages expects a window-relative point.
+            let height = CGDisplayBounds(CGMainDisplayID()).size.height;
+            let point = CGPoint { x: button.x, y: height - button.y };
+            let event = |kind, pressure| {
+                let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                    kind, point, NSEventModifierFlags::empty(), NSProcessInfo::processInfo().systemUptime(),
+                    button.window as isize, None, 1, 1, pressure,
+                )?.CGEvent()?;
+                let location = CGEvent::location(Some(&event));
+                ((location.x - button.x).abs() < 1.0 && (location.y - button.y).abs() < 1.0).then_some(event)
+            };
+            let (Some(down), Some(up)) = (event(NSEventType::LeftMouseDown, 1.0), event(NSEventType::LeftMouseUp, 0.0))
+            else {
+                return false;
+            };
+            if messages_pid() != Some(button.pid) || front_pid() != Some(button.pid) || self.on_console() {
+                return false;
+            }
+            CGEvent::post_to_pid(button.pid, Some(&down));
+            CGEvent::post_to_pid(button.pid, Some(&up));
+            true
+        })
     }
 
     fn reopen(&self) {

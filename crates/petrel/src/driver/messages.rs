@@ -524,8 +524,70 @@ impl<S: System> Messages<S> {
         if message.from_me { Ok(()) } else { refuse(ErrorCode::Invalid, "only your own messages can be changed") }
     }
 
+    fn notify_by_link(&self, message: &Message) -> Done {
+        let idle = || !self.mac.on_console() && self.mac.since_input() >= RECENTLY;
+        if !idle() || self.returning.borrow().is_some() || self.typing.borrow().is_some() {
+            return refuse(ErrorCode::Busy, BUSY);
+        }
+        let Some(item) = self.open_item()? else { return refuse(ErrorCode::Busy, NO_CHAT) };
+        let Some(back) = chat_in_item(&item) else { return refuse(ErrorCode::Busy, DRAFT) };
+        let restore = !same_chat(back, &message.chat);
+        if (restore && !self.mac.can_leave_for_notify(back))
+            || !self.mac.can_notify(message)
+            || !idle()
+            || !self.is_open(back)?
+        {
+            return refuse(ErrorCode::Busy, "Only the latest quietly delivered message can notify someone");
+        }
+        if restore {
+            self.returning.replace(Some(LinkReturn {
+                back: back.to_owned(),
+                target: message.chat.clone(),
+                started: self.mac.now(),
+            }));
+        }
+        self.in_front.set(Some(self.mac.now()));
+        self.mac.come_forward();
+        let result = (|| {
+            if !idle() || !self.is_open(back)? || !self.mac.can_notify(message) {
+                return refuse(ErrorCode::Busy, BUSY);
+            }
+            self.mac.open(&chat_link(&message.chat));
+            let until = self.mac.now() + PATIENCE;
+            while idle() && self.mac.now() < until && !self.is_open(&message.chat)? {
+                self.mac.sleep(STEP);
+            }
+            self.mac.sleep(SETTLE);
+            let safe = || -> Done<bool> {
+                Ok(self.mac.now() < self.until.get()
+                    && self.mac.can_notify(message)
+                    && self.is_open(&message.chat)?
+                    && idle())
+            };
+            if !safe()? {
+                return refuse(ErrorCode::Busy, BUSY);
+            }
+            let button =
+                self.mac.notify_button(&message.text()).map_err(|why| Refusal::new(ErrorCode::Unavailable, why))?;
+            if !safe()? || !self.mac.click_notify(button) {
+                return refuse(ErrorCode::Busy, BUSY);
+            }
+            self.acted.set(true);
+            self.mac.sleep(SETTLE);
+            Ok(())
+        })();
+        self.finish_link();
+        result
+    }
+
     fn notify(&self, message: &Message) -> Done {
         self.own(message)?;
+        if !self.mac.on_console()
+            && let Some(app) = self.mac.messages()
+            && matches!(scene_windows(&app), Err(Trouble::Refused(_)))
+        {
+            return self.notify_by_link(message);
+        }
         let part = message.parts.iter().map(part_index).max().unwrap_or(0);
         self.at_message(message, part, |sought, _| {
             let button = self.wait("Messages does not offer to notify them anyway", |screen| {

@@ -609,6 +609,38 @@ fn an_inaccessible_window_waits_for_accessibility_instead_of_reopening() {
 }
 
 #[test]
+fn off_console_notify_checks_the_last_message_again_after_finding_the_button() {
+    let background = || {
+        let desk = desk();
+        desk.state().on_console = false;
+        desk.state().hidden_windows = true;
+        desk
+    };
+    let notify = Action::Notify { message: mine() };
+    let mut available = background();
+    assert_eq!(available.does(&notify), ["Notify Anyway"]);
+    let mut wrong = background();
+    wrong.state().link_opens = Some(GROUP.into());
+    wrong.refuses(&notify, ErrorCode::Busy);
+    let mut unread = background();
+    unread.state().chats[1].unread = true;
+    unread.refuses(&notify, ErrorCode::Busy);
+    assert!(unread.state().log.is_empty());
+    let mut ambiguous = background();
+    ambiguous.state().pending_notify = true;
+    ambiguous.refuses(&notify, ErrorCode::Busy);
+    assert!(ambiguous.state().log.is_empty());
+    let mut newer = background();
+    newer.state().after(Duration::from_millis(700), |state| {
+        state.chats[1].lines.push(line("A3", "next", "10:02", true));
+    });
+    newer.refuses(&notify, ErrorCode::Busy);
+    let mut interrupted = background();
+    interrupted.state().after(Duration::from_millis(700), |state| state.on_console = true);
+    interrupted.refuses(&notify, ErrorCode::Busy);
+}
+
+#[test]
 fn off_console_a_link_reads_the_chat_and_returns_to_the_previous_one() {
     let mut desk = desk();
     desk.state().hidden_windows = true;

@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
 
-use super::system::{Element, Key, NoDiskAccess, Read, Rect, System, Unreadable};
+use super::system::{Element, Key, NoDiskAccess, NotifyButton, Read, Rect, System, Unreadable};
 
 #[derive(Clone, Debug)]
 pub struct Line {
@@ -90,6 +90,7 @@ pub struct State {
     pub windows: usize,
     pub hidden_windows: bool,
     pub needs_read_command: bool,
+    pub pending_notify: bool,
     pub newest: i64,
     /// What is written in the field of every window after the first.
     pub spare: String,
@@ -804,6 +805,7 @@ impl FakeMac {
             windows: 1,
             hidden_windows: false,
             needs_read_command: false,
+            pending_notify: false,
             newest: 0,
             spare: String::new(),
             link_takes: Duration::from_millis(250),
@@ -907,6 +909,27 @@ impl System for FakeMac {
     fn read_allowed(&self, guid: &str, through: Option<i64>) -> bool {
         let state = self.state.borrow();
         state.chats.iter().any(|chat| chat.guid == guid && (!chat.unread || Some(state.newest) <= through))
+    }
+    fn can_leave_for_notify(&self, guid: &str) -> bool {
+        self.is_read(guid) && !self.state.borrow().pending_notify
+    }
+    fn can_notify(&self, message: &petrel_proto::Message) -> bool {
+        self.state.borrow().chats.iter().any(|chat| {
+            chat.guid == message.chat && !chat.unread && chat.lines.last().is_some_and(|line| line.guid == message.guid)
+        })
+    }
+    fn notify_button(&self, _: &str) -> Result<NotifyButton, &'static str> {
+        self.sleep(Duration::from_millis(200));
+        Ok(NotifyButton { pid: 1, window: 2, x: 3.0, y: 4.0 })
+    }
+    fn click_notify(&self, button: NotifyButton) -> bool {
+        assert_eq!((button.pid, button.window, button.x, button.y), (1, 2, 3.0, 4.0));
+        let mut state = self.state.borrow_mut();
+        if !state.in_front || state.on_console || state.view != state.open {
+            return false;
+        }
+        state.log.push("Notify Anyway".into());
+        true
     }
     fn reopen(&self) {
         let mut state = self.state.borrow_mut();

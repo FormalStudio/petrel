@@ -171,6 +171,13 @@ System Settings. Its rules, in order of importance:
 One action runs at a time. The Mac's session need not be the one on the display: somebody else can be
 using the Mac under their own account.
 
+When Accessibility returns the application instead of a window, Notify Anyway has no menu
+command. In an idle session off the display, Petrel can use Screen Recording to locate the
+button in the Messages window. The signed helper checks two frames with Vision on the Mac.
+It requires the outgoing text above Delivered Quietly and a single Notify Anyway link below.
+It saves no images. Petrel rechecks the selected chat and its latest message before sending
+the click to Messages. It never queues the click for later.
+
 ### Find My
 
 Petrel serves the people whose location the owner sees in Find My. With SIP on Apple closes every direct
@@ -230,7 +237,7 @@ three ways above. "With keys" is what refuses while somebody uses the Mac.
 | New members | driver, with keys | done |
 | Remove a member, leave a group | driver | built, not tried live |
 | Delete a chat | driver | done |
-| Notify Anyway | driver | built, not tried live |
+| Notify Anyway | driver | verified off the display on macOS 27.3 |
 | Find My locations of people, live | the window of Find My | done |
 | Maps | Apple Maps | done |
 | Hide alerts | driver | planned |

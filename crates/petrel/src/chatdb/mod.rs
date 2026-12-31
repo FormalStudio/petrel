@@ -469,6 +469,13 @@ impl ChatDb {
     }
 
     #[cfg(target_os = "macos")]
+    pub fn pending_notify(&self, guid: &str) -> Result<bool> {
+        let last =
+            self.messages("c.guid = ?1 AND m.is_from_me = 1 ORDER BY m.date DESC, m.ROWID DESC LIMIT 1", [guid])?;
+        Ok(last.first().is_some_and(|message| message.delivered_quietly && !message.notified))
+    }
+
+    #[cfg(target_os = "macos")]
     pub fn link_chat(&self, identifier: &str) -> Result<Option<Chat>> {
         // A groupid link carries no service, so it must name only one conversation.
         let sql = "SELECT min(guid) FROM chat WHERE chat_identifier = ?1 COLLATE NOCASE HAVING count(*) = 1";
